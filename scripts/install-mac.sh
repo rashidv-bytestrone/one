@@ -77,10 +77,22 @@ fi
 echo "Building ${APP_NAME}.app locally (first build takes ~1-2 minutes)..."
 bash "$WORK_DIR/scripts/package-mac.sh" --app-only
 
-# 5. Install into /Applications and launch
-echo "Installing to $INSTALL_DEST..."
-rm -rf "$INSTALL_DEST"
-cp -R "$WORK_DIR/dist/${APP_NAME}.app" "$INSTALL_DEST"
+# 5. Install into /Applications (or ~/Applications if /Applications is not writable) and launch
+INSTALLED_PATH=""
+if [ -w "/Applications" ]; then
+  if rm -rf "$INSTALL_DEST" 2>/dev/null && cp -R "$WORK_DIR/dist/${APP_NAME}.app" "$INSTALL_DEST" 2>/dev/null; then
+    INSTALLED_PATH="$INSTALL_DEST"
+  fi
+fi
 
-echo "Done! Launching ${APP_NAME}..."
-open "$INSTALL_DEST"
+if [ -z "$INSTALLED_PATH" ]; then
+  USER_APPS="$HOME/Applications"
+  mkdir -p "$USER_APPS"
+  INSTALLED_PATH="$USER_APPS/${APP_NAME}.app"
+  echo "/Applications is not writable without admin rights; installing to $INSTALLED_PATH instead..."
+  rm -rf "$INSTALLED_PATH"
+  cp -R "$WORK_DIR/dist/${APP_NAME}.app" "$INSTALLED_PATH"
+fi
+
+echo "Installed to $INSTALLED_PATH! Launching ${APP_NAME}..."
+open "$INSTALLED_PATH"
