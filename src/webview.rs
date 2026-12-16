@@ -97,30 +97,80 @@ const BRIDGE_JS: &str = r#"
     } catch (_) {}
   }
 
+  function isAuthHostOrPath(host, pathLower) {
+    if (host === 'auth.bytestrone.com' || host.indexOf('auth.') === 0) {
+      return true;
+    }
+    return (
+      pathLower === '/login' ||
+      pathLower.indexOf('/login') !== -1 ||
+      pathLower.indexOf('/sign-in') !== -1 ||
+      pathLower.indexOf('/signin') !== -1 ||
+      pathLower.indexOf('/auth/') !== -1 ||
+      pathLower.indexOf('/oauth') !== -1 ||
+      pathLower.indexOf('/realms/') !== -1 ||
+      pathLower.indexOf('/callback') !== -1
+    );
+  }
+
+  function looksLikeTransientLoader() {
+    var text = (document.body && document.body.innerText ? document.body.innerText : '').replace(/\s+/g, ' ').trim();
+    if (text.length < 20) return true;
+    if (text.length < 80) {
+      var lower = text.toLowerCase();
+      if (
+        lower.indexOf('loading') !== -1 ||
+        lower.indexOf('signing in') !== -1 ||
+        lower.indexOf('redirecting') !== -1 ||
+        lower.indexOf('authenticating') !== -1 ||
+        lower.indexOf('verifying') !== -1
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function checkAuthAndAutoSso() {
     var host = (location.hostname || '').toLowerCase();
     var pathLower = (location.pathname || '').toLowerCase();
 
     if (host === 'login.microsoftonline.com' || host.endsWith('.microsoftonline.com') || host === 'login.live.com') {
+      window.__oneAuthDone = false;
       reportAuth('microsoft');
 
-      // Once initial sign-in is complete, auto-select a single @bytestrone.com account tile if shown.
+      // Once initial sign-in is complete, auto-select a single signed-in account tile or KMSI prompt if shown.
       if (window.__oneAutoSelectAccount) {
         var pw = document.querySelector('input[type="password"]');
         var otp = document.querySelector('#idTxtBx_SAOTCC_OTC, input[name="otc"]');
+        var userInput = document.querySelector('input[name="loginfmt"]');
         var err = document.querySelector('#usernameError, #passwordError, .alert-error');
-        if (!isVisible(pw) && !isVisible(otp) && !isVisible(err)) {
-          var tiles = document.querySelectorAll('#tilesHolder [data-test-id]');
-          var matched = [];
+        if (!isVisible(pw) && !isVisible(otp) && !isVisible(userInput) && !isVisible(err)) {
+          var tiles = document.querySelectorAll('#tilesHolder [data-test-id], [role="button"][data-test-id]');
+          var byEmail = {};
+          var emails = [];
           for (var i = 0; i < tiles.length; i++) {
-            var id = (tiles[i].getAttribute('data-test-id') || '').toLowerCase();
-            if (id.indexOf('@bytestrone.com') !== -1 && isVisible(tiles[i])) {
-              matched.push(tiles[i]);
+            var el = tiles[i];
+            var id = (el.getAttribute('data-test-id') || '').trim().toLowerCase();
+            if (!id || id.indexOf('@') === -1 || id.indexOf('other') !== -1 || !isVisible(el)) {
+              continue;
+            }
+            if (!byEmail[id]) {
+              byEmail[id] = el.closest('[role="button"], .tile, .table') || el;
+              emails.push(id);
             }
           }
-          if (matched.length === 1 && !recentlyTried('__one_auto_tile', 12000)) {
+          if (emails.length === 1 && !recentlyTried('__one_auto_tile', 8000)) {
             markTried('__one_auto_tile');
-            matched[0].click();
+            byEmail[emails[0]].click();
+            return;
+          }
+
+          var kmsi = document.querySelector('#KmsiDescription');
+          var yesBtn = document.querySelector('#idSIButton9');
+          if (isVisible(kmsi) && isVisible(yesBtn) && !recentlyTried('__one_auto_kmsi', 8000)) {
+            markTried('__one_auto_kmsi');
+            yesBtn.click();
           }
         }
       }
@@ -129,16 +179,13 @@ const BRIDGE_JS: &str = r#"
 
     if (host === 'bytestrone.com' || host.endsWith('.bytestrone.com')) {
       var trigger = findMicrosoftLoginTrigger();
-      var onAuthPath =
-        pathLower === '/login' ||
-        pathLower.indexOf('/login/') !== -1 ||
-        pathLower.indexOf('/signin') !== -1 ||
-        pathLower.indexOf('/auth/') !== -1;
+      var onAuthPath = isAuthHostOrPath(host, pathLower);
 
       if (trigger) {
+        window.__oneAuthDone = false;
         reportAuth('app_login');
         var originKey = '__one_auto_sso:' + location.origin;
-        if (!recentlyTried(originKey, 12000)) {
+        if (!recentlyTried(originKey, 8000)) {
           markTried(originKey);
           setTimeout(function() {
             var btn = findMicrosoftLoginTrigger();
@@ -148,9 +195,19 @@ const BRIDGE_JS: &str = r#"
         return;
       }
 
-      if (!onAuthPath && document.readyState !== 'loading') {
-        reportAuth('authenticated');
+      if (onAuthPath) {
+        window.__oneAuthDone = false;
+        scheduleCheck(300);
+        return;
       }
+
+      if (document.readyState === 'loading' || looksLikeTransientLoader()) {
+        scheduleCheck(300);
+        return;
+      }
+
+      window.__oneAuthDone = true;
+      reportAuth('authenticated');
     }
   }
 
@@ -163,10 +220,38 @@ const BRIDGE_JS: &str = r#"
     }, delay);
   }
 
-  document.addEventListener('DOMContentLoaded', function() { scheduleCheck(150); });
+  function onRouteChange() {
+    window.__oneAuthDone = false;
+    scheduleCheck(150);
+  }
+  ['pushState', 'replaceState'].forEach(function(fn) {
+    var orig = history[fn];
+    if (typeof orig === 'function') {
+      history[fn] = function() {
+        var res = orig.apply(this, arguments);
+        onRouteChange();
+        return res;
+      };
+    }
+  });
+  var observer = new MutationObserver(function() {
+    if (!window.__oneAuthDone) {
+      scheduleCheck(200);
+    }
+  });
+  if (document.documentElement) {
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+  }
+  document.addEventListener('DOMContentLoaded', function() {
+    if (document.documentElement && !window.__oneObserverAttached) {
+      window.__oneObserverAttached = true;
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+    }
+    scheduleCheck(150);
+  });
   window.addEventListener('load', function() { scheduleCheck(250); });
-  window.addEventListener('popstate', function() { scheduleCheck(250); });
-  window.addEventListener('hashchange', function() { scheduleCheck(250); });
+  window.addEventListener('popstate', onRouteChange);
+  window.addEventListener('hashchange', onRouteChange);
 
   var observer = new MutationObserver(function() {
     scheduleCheck(200);
@@ -355,10 +440,34 @@ impl WebViewPool {
             if self.last_visible.get(&app.id).copied() != Some(visible) {
                 let _ = view.set_visible(visible);
                 self.last_visible.insert(app.id.clone(), visible);
+                if visible {
+                    raise_webview_layer_order(ui);
+                }
             }
         }
 
         Ok(())
+    }
+
+    pub fn has_view(&self, app_id: &str) -> bool {
+        self.views.contains_key(app_id)
+    }
+
+    /// Forces macOS CoreAnimation / WKWebView to re-composite the active view after
+    /// authentication transitions or header relayouts so it never remains blank until a tab switch.
+    pub fn refresh_compositor(&self, ui: &Ui<'_>, app_id: &str) {
+        if !self.last_visible.get(app_id).copied().unwrap_or(false) {
+            return;
+        }
+        let Some(view) = self.views.get(app_id) else {
+            return;
+        };
+        let _ = view.set_visible(false);
+        flush_macos_transactions();
+        let _ = view.set_visible(true);
+        raise_webview_layer_order(ui);
+        flush_macos_transactions();
+        let _ = view.evaluate_script("window.dispatchEvent(new Event('resize'));");
     }
 
     pub fn go_back(&self, app_id: &str) {
@@ -412,6 +521,80 @@ impl WebViewPool {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+fn raise_webview_layer_order(ui: &Ui<'_>) {
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use objc2::msg_send;
+    use objc2::runtime::{AnyObject, Bool};
+
+    let Ok(handle) = ui.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    let ns_view = appkit.ns_view.as_ptr().cast::<AnyObject>();
+    if ns_view.is_null() {
+        return;
+    }
+
+    // SAFETY: runs on the main thread for a live winit NSView containing cpui-render's CALayer and child WKWebViews.
+    unsafe {
+        let mut child_layers: Vec<*mut AnyObject> = Vec::new();
+        let subviews: *mut AnyObject = msg_send![ns_view, subviews];
+        if !subviews.is_null() {
+            let count: usize = msg_send![subviews, count];
+            for i in 0..count {
+                let subview: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+                if !subview.is_null() {
+                    let _: () = msg_send![subview, setWantsLayer: Bool::YES];
+                    let layer: *mut AnyObject = msg_send![subview, layer];
+                    if !layer.is_null() {
+                        let _: () = msg_send![layer, setZPosition: 10.0f64];
+                        child_layers.push(layer);
+                    }
+                    let _: () = msg_send![subview, setNeedsLayout: Bool::YES];
+                    let _: () = msg_send![subview, setNeedsDisplay: Bool::YES];
+                }
+            }
+        }
+
+        let root_layer: *mut AnyObject = msg_send![ns_view, layer];
+        if !root_layer.is_null() {
+            let sublayers: *mut AnyObject = msg_send![root_layer, sublayers];
+            if !sublayers.is_null() {
+                let count: usize = msg_send![sublayers, count];
+                for i in 0..count {
+                    let layer: *mut AnyObject = msg_send![sublayers, objectAtIndex: i];
+                    if !layer.is_null() && !child_layers.contains(&layer) {
+                        let _: () = msg_send![layer, setZPosition: -10.0f64];
+                    }
+                }
+            }
+        }
+        let _: () = msg_send![ns_view, setNeedsDisplay: Bool::YES];
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raise_webview_layer_order(_ui: &Ui<'_>) {}
+
+#[cfg(target_os = "macos")]
+fn flush_macos_transactions() {
+    use objc2::msg_send;
+    use objc2::runtime::AnyClass;
+
+    // SAFETY: CATransaction +flush is thread-safe on the main thread when QuartzCore is loaded.
+    unsafe {
+        if let Some(cls) = AnyClass::get(c"CATransaction") {
+            let _: () = msg_send![cls, flush];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn flush_macos_transactions() {}
 
 fn is_shared_sso_or_org_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {

@@ -61,6 +61,7 @@ pub struct OneBytestroneApp {
     appearance_applied: bool,
     confirm_sign_out: bool,
     top_bar_hint: Option<&'static str>,
+    pending_compositor_refresh: Option<String>,
 }
 
 impl OneBytestroneApp {
@@ -70,7 +71,7 @@ impl OneBytestroneApp {
         let auth_status_label = if config.has_signed_in {
             "Verifying Microsoft session…".to_owned()
         } else {
-            "Sign in with Microsoft to unlock apps".to_owned()
+            "Sign in with Microsoft (choose 'Yes' on 'Stay signed in?')".to_owned()
         };
         Self {
             config,
@@ -89,6 +90,7 @@ impl OneBytestroneApp {
             appearance_applied: false,
             confirm_sign_out: false,
             top_bar_hint: None,
+            pending_compositor_refresh: None,
         }
     }
 
@@ -163,8 +165,13 @@ impl OneBytestroneApp {
                     self.current_urls.insert(app_id, url);
                 }
                 WebEvent::PageFinished { app_id, url } => {
+                    let is_active = self.config.active_app_id.as_deref() == Some(app_id.as_str());
                     self.loading_ids.remove(&app_id);
-                    self.current_urls.insert(app_id, url);
+                    self.current_urls.insert(app_id.clone(), url);
+                    if is_active && self.auth_unlocked {
+                        self.pending_compositor_refresh = Some(app_id);
+                        ui.request_repaint();
+                    }
                 }
                 WebEvent::AuthState { app_id, state }
                     if self.config.active_app_id.as_deref() == Some(app_id.as_str()) =>
@@ -180,8 +187,13 @@ impl OneBytestroneApp {
                     }
                     AuthPageState::Authenticated => {
                         let was_signed_in = self.config.has_signed_in;
+                        let was_unlocked = self.auth_unlocked;
                         self.auth_unlocked = true;
                         self.auth_status_label = "Signed in with Microsoft".to_owned();
+                        if !was_unlocked {
+                            self.pending_compositor_refresh = Some(app_id.clone());
+                            ui.request_repaint();
+                        }
                         if !was_signed_in {
                             self.config.has_signed_in = true;
                             self.config.save();
@@ -636,11 +648,19 @@ impl OneBytestroneApp {
             return;
         };
 
+        if let Some(refresh_id) = self.pending_compositor_refresh.as_deref()
+            && refresh_id == active_app.id
+            && !self.show_quick_switcher
+        {
+            self.pool.refresh_compositor(ui, &active_app.id);
+            self.pending_compositor_refresh = None;
+        }
+        let has_view = self.pool.has_view(&active_app.id);
         let (_, viewport_resp): ((), Response) =
             ui.column().fill().center().gap(10).children_with_response(|ui| {
                 if let Some(err) = &self.webview_error {
                     ui.alert(err).danger();
-                } else {
+                } else if !has_view {
                     if let Some(logo) = &self.logo {
                         ui.image(logo).size(44, 49).alt("One");
                     }
@@ -1186,7 +1206,9 @@ impl OneBytestroneApp {
         }
         if do_sign_out {
             self.auth_unlocked = false;
-            self.auth_status_label = "Sign in with Microsoft to unlock apps".to_owned();
+            self.pending_compositor_refresh = None;
+            self.auth_status_label =
+                "Sign in with Microsoft (choose 'Yes' on 'Stay signed in?')".to_owned();
             self.show_quick_switcher = false;
             self.config.has_signed_in = false;
             self.config.active_app_id = self.config.apps.first().map(|a| a.id.clone());
