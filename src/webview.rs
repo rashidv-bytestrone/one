@@ -39,10 +39,14 @@ const BRIDGE_JS: &str = r#"
 
   function isVisible(el) {
     if (!el) return false;
+    if (el.closest && el.closest('[aria-hidden="true"], [hidden]')) return false;
     var style = window.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    if (!el.offsetParent && style.position !== 'fixed') return false;
     var r = el.getBoundingClientRect();
-    return r.width > 4 && r.height > 4;
+    if (r.width <= 4 || r.height <= 4) return false;
+    if (r.right <= 0 || r.left >= (window.innerWidth || 2000)) return false;
+    return true;
   }
 
   function recentlyTried(key, ms) {
@@ -63,7 +67,11 @@ const BRIDGE_JS: &str = r#"
   function findMicrosoftLoginTrigger() {
     var candidates = document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"]');
     var pathLower = (location.pathname || '').toLowerCase();
-    var onLoginRoute = pathLower.indexOf('login') !== -1 || pathLower.indexOf('signin') !== -1 || pathLower.indexOf('auth') !== -1;
+    var onLoginRoute =
+      pathLower.indexOf('login') !== -1 ||
+      pathLower.indexOf('sign-in') !== -1 ||
+      pathLower.indexOf('signin') !== -1 ||
+      pathLower.indexOf('auth') !== -1;
 
     for (var i = 0; i < candidates.length; i++) {
       var el = candidates[i];
@@ -139,13 +147,47 @@ const BRIDGE_JS: &str = r#"
       window.__oneAuthDone = false;
       reportAuth('microsoft');
 
-      // Once initial sign-in is complete, auto-select a single signed-in account tile or KMSI prompt if shown.
-      if (window.__oneAutoSelectAccount) {
-        var pw = document.querySelector('input[type="password"]');
-        var otp = document.querySelector('#idTxtBx_SAOTCC_OTC, input[name="otc"]');
-        var userInput = document.querySelector('input[name="loginfmt"]');
-        var err = document.querySelector('#usernameError, #passwordError, .alert-error');
-        if (!isVisible(pw) && !isVisible(otp) && !isVisible(userInput) && !isVisible(err)) {
+      var pw = document.querySelector('input[type="password"]');
+      var otp = document.querySelector('#idTxtBx_SAOTCC_OTC, input[name="otc"], #idRichContext_DisplaySign');
+      var userInput = document.querySelector('input[name="loginfmt"]');
+      var err = document.querySelector('#usernameError, #passwordError, .alert-error');
+
+      if (!isVisible(pw) && !isVisible(otp) && !isVisible(userInput) && !isVisible(err)) {
+        // Always opt into persistent Entra session ("Stay signed in?") after user authenticates,
+        // including on initial login, so ESTSAUTHPERSISTENT survives quitting OneApp.
+        var bodyTextLower = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
+        var kmsiMarker = document.querySelector('#KmsiDescription, #KmsiCheckboxField, input[name="DontShowAgain"]');
+        var yesBtn = document.querySelector('#idSIButton9');
+        if (!isVisible(yesBtn)) {
+          yesBtn = null;
+          var allBtns = document.querySelectorAll('button, input[type="submit"], input[type="button"]');
+          for (var b = 0; b < allBtns.length; b++) {
+            var bLabel = ((allBtns[b].innerText || allBtns[b].value || '') + '').trim().toLowerCase();
+            if (bLabel === 'yes' && isVisible(allBtns[b])) {
+              yesBtn = allBtns[b];
+              break;
+            }
+          }
+        }
+        var yesLabel = yesBtn ? ((yesBtn.innerText || yesBtn.value || '') + '').trim().toLowerCase() : '';
+        var onKmsi =
+          (isVisible(kmsiMarker) || bodyTextLower.indexOf('stay signed in?') !== -1) &&
+          isVisible(yesBtn) &&
+          (yesLabel === 'yes' || isVisible(kmsiMarker));
+        if (onKmsi) {
+          var dontShow = document.querySelector('#KmsiCheckboxField, input[name="DontShowAgain"]');
+          if (dontShow && isVisible(dontShow) && !dontShow.checked) {
+            dontShow.click();
+          }
+          if (!recentlyTried('__one_auto_kmsi', 8000)) {
+            markTried('__one_auto_kmsi');
+            setTimeout(function() { yesBtn.click(); }, 100);
+          }
+          return;
+        }
+
+        // Once initial sign-in is complete, auto-select a single signed-in account tile if shown.
+        if (window.__oneAutoSelectAccount) {
           var tiles = document.querySelectorAll('#tilesHolder [data-test-id], [role="button"][data-test-id]');
           var byEmail = {};
           var emails = [];
@@ -163,14 +205,6 @@ const BRIDGE_JS: &str = r#"
           if (emails.length === 1 && !recentlyTried('__one_auto_tile', 8000)) {
             markTried('__one_auto_tile');
             byEmail[emails[0]].click();
-            return;
-          }
-
-          var kmsi = document.querySelector('#KmsiDescription');
-          var yesBtn = document.querySelector('#idSIButton9');
-          if (isVisible(kmsi) && isVisible(yesBtn) && !recentlyTried('__one_auto_kmsi', 8000)) {
-            markTried('__one_auto_kmsi');
-            yesBtn.click();
           }
         }
       }
@@ -252,13 +286,6 @@ const BRIDGE_JS: &str = r#"
   window.addEventListener('load', function() { scheduleCheck(250); });
   window.addEventListener('popstate', onRouteChange);
   window.addEventListener('hashchange', onRouteChange);
-
-  var observer = new MutationObserver(function() {
-    scheduleCheck(200);
-  });
-  if (document.documentElement) {
-    observer.observe(document.documentElement, { childList: true, subtree: true });
-  }
   scheduleCheck(300);
 })();
 "#;
@@ -519,6 +546,20 @@ impl WebViewPool {
         if let Some(app) = active_app {
             self.load_home(app);
         }
+    }
+
+    /// Forces an IPC round-trip with the WebKit cookie store so newly issued
+    /// persistent SSO cookies (like ESTSAUTHPERSISTENT) commit before shutdown.
+    pub fn flush_cookies(&self) {
+        if let Some(any_view) = self.views.values().next() {
+            let _ = any_view.cookies();
+        }
+    }
+}
+
+impl Drop for WebViewPool {
+    fn drop(&mut self) {
+        self.flush_cookies();
     }
 }
 

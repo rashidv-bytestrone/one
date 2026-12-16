@@ -1240,6 +1240,7 @@ impl App for OneBytestroneApp {
             set_macos_dock_icon(crate::DOCK_ICON_PNG);
         }
         if app.windows().is_empty() {
+            self.pool.flush_cookies();
             app.quit();
         }
     }
