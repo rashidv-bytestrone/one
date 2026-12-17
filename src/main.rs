@@ -1,6 +1,6 @@
 mod app;
 mod config;
-mod webview;
+mod launcher;
 
 use cpui::{Bitmap, Options};
 
@@ -15,8 +15,8 @@ fn main() -> Result<(), cpui::Error> {
     let (light, dark) = build_themes();
     let mut options = Options::new("OneApp")
         .app_id("com.bytestrone.oneapp")
-        .size(1280, 820)
-        .min_size(840, 540)
+        .size(920, 600)
+        .min_size(680, 440)
         .centered()
         .integrated_title_bar(true)
         .themes(light, dark);

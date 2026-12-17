@@ -70,6 +70,8 @@ cat > "$CONTENTS/Info.plist" <<EOF
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>OneApp uses Apple Events to focus existing Bytestrone tabs in Safari or Microsoft Edge instead of opening duplicate tabs.</string>
 </dict>
 </plist>
 EOF

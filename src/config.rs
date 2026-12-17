@@ -147,6 +147,73 @@ impl AppEntry {
 
 const PREBUILT_VERSION: u32 = 2;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrowserChoice {
+    Edge,
+    Safari,
+    Default,
+}
+
+impl BrowserChoice {
+    pub const ALL: [BrowserChoice; 3] = [
+        BrowserChoice::Edge,
+        BrowserChoice::Safari,
+        BrowserChoice::Default,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BrowserChoice::Edge => "Microsoft Edge",
+            BrowserChoice::Safari => "Safari",
+            BrowserChoice::Default => "System Default",
+        }
+    }
+
+    pub fn bundle_app_name(self) -> Option<&'static str> {
+        match self {
+            BrowserChoice::Edge => Some("Microsoft Edge"),
+            BrowserChoice::Safari => Some("Safari"),
+            BrowserChoice::Default => None,
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            BrowserChoice::Edge => {
+                "Recommended on company Macs. Uses Intune Platform SSO and keeps Microsoft Entra sessions across restarts."
+            }
+            BrowserChoice::Safari => {
+                "Built-in macOS browser with native Platform SSO and Apple Keychain session persistence."
+            }
+            BrowserChoice::Default => {
+                "Opens portals in whatever browser macOS currently uses as your default."
+            }
+        }
+    }
+
+    pub fn is_installed(self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let bundle = match self {
+                BrowserChoice::Edge => "Microsoft Edge.app",
+                BrowserChoice::Safari => "Safari.app",
+                BrowserChoice::Default => return true,
+            };
+            if PathBuf::from("/Applications").join(bundle).exists() {
+                return true;
+            }
+            if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
+                return home.join("Applications").join(bundle).exists();
+            }
+            false
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            matches!(self, BrowserChoice::Default)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub apps: Vec<AppEntry>,
@@ -157,6 +224,8 @@ pub struct AppConfig {
     pub prebuilt_version: u32,
     #[serde(default)]
     pub has_signed_in: bool,
+    #[serde(default)]
+    pub browser: Option<BrowserChoice>,
 }
 
 impl Default for AppConfig {
@@ -169,6 +238,7 @@ impl Default for AppConfig {
             theme: ThemeMode::System,
             prebuilt_version: PREBUILT_VERSION,
             has_signed_in: false,
+            browser: None,
         }
     }
 }
@@ -271,14 +341,6 @@ pub fn config_file_path() -> PathBuf {
     }
 }
 
-pub fn webview_data_dir() -> PathBuf {
-    if let Some(dirs) = project_dirs() {
-        dirs.data_local_dir().join("webview-profile")
-    } else {
-        PathBuf::from(".onebytestrone-webview")
-    }
-}
-
 impl AppConfig {
     pub fn load() -> Self {
         let path = config_file_path();
@@ -359,6 +421,20 @@ mod tests {
         let existing = default_apps();
         assert_eq!(make_app_id("leave", &existing), "leave");
         assert_eq!(make_app_id("timesheet", &existing), "timesheet-2");
+    }
+
+    #[test]
+    fn deserializes_legacy_config_without_browser() {
+        let raw = r#"{
+            "apps": [],
+            "active_app_id": null,
+            "theme": "Dark",
+            "prebuilt_version": 2,
+            "has_signed_in": true
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(raw).expect("valid legacy json");
+        assert_eq!(cfg.browser, None);
+        assert_eq!(cfg.theme, ThemeMode::Dark);
     }
 }
 
