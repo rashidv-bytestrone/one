@@ -424,11 +424,15 @@ impl WebViewPool {
                 self.auto_select_account, BRIDGE_JS
             );
 
-            let view = WebViewBuilder::new_with_web_context(&mut self.context)
+            let mut builder = WebViewBuilder::new_with_web_context(&mut self.context)
                 .with_url(app.url())
                 .with_bounds(wry_bounds)
                 .with_visible(visible)
-                .with_initialization_script(&init_script)
+                .with_initialization_script(&init_script);
+            if let Some(ua) = platform_user_agent() {
+                builder = builder.with_user_agent(ua);
+            }
+            let view = builder
                 .with_ipc_handler(move |req| {
                     let msg = req.body().to_owned();
                     let evt = match msg.as_str() {
@@ -660,6 +664,61 @@ fn flush_macos_transactions() {
 #[cfg(not(target_os = "macos"))]
 fn flush_macos_transactions() {}
 
+#[cfg(target_os = "macos")]
+fn platform_user_agent() -> Option<String> {
+    use std::ffi::CStr;
+    use std::sync::OnceLock;
+
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    static UA: OnceLock<String> = OnceLock::new();
+    Some(
+        UA.get_or_init(|| {
+            // SAFETY: queries Foundation NSBundle metadata for installed Safari on main thread/process.
+            let safari_ver = unsafe {
+                let path: *mut AnyObject = msg_send![
+                    class!(NSString),
+                    stringWithUTF8String: c"/Applications/Safari.app".as_ptr()
+                ];
+                let bundle: *mut AnyObject = if !path.is_null() {
+                    msg_send![class!(NSBundle), bundleWithPath: path]
+                } else {
+                    std::ptr::null_mut()
+                };
+                let key: *mut AnyObject = msg_send![
+                    class!(NSString),
+                    stringWithUTF8String: c"CFBundleShortVersionString".as_ptr()
+                ];
+                let val: *mut AnyObject = if !bundle.is_null() && !key.is_null() {
+                    msg_send![bundle, objectForInfoDictionaryKey: key]
+                } else {
+                    std::ptr::null_mut()
+                };
+                let cstr: *const std::ffi::c_char = if !val.is_null() {
+                    msg_send![val, UTF8String]
+                } else {
+                    std::ptr::null()
+                };
+                if !cstr.is_null() {
+                    CStr::from_ptr(cstr).to_string_lossy().into_owned()
+                } else {
+                    "18.5".to_owned()
+                }
+            };
+            format!(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{safari_ver} Safari/605.1.15"
+            )
+        })
+        .clone(),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_user_agent() -> Option<String> {
+    None
+}
+
 fn is_shared_sso_or_org_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
@@ -677,4 +736,17 @@ fn is_shared_sso_or_org_url(raw: &str) -> bool {
         || host.ends_with(".msauth.net")
         || host.ends_with(".msftauth.net")
         || host.ends_with(".microsoft.com")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::platform_user_agent;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_user_agent_matches_safari_format() {
+        let ua = platform_user_agent().expect("Safari UA should be built on macOS");
+        assert!(ua.contains("Version/"));
+        assert!(ua.ends_with("Safari/605.1.15"));
+    }
 }
