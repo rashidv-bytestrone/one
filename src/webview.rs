@@ -176,12 +176,35 @@ const BRIDGE_JS: &str = r#"
           (yesLabel === 'yes' || isVisible(kmsiMarker));
         if (onKmsi) {
           var dontShow = document.querySelector('#KmsiCheckboxField, input[name="DontShowAgain"]');
-          if (dontShow && isVisible(dontShow) && !dontShow.checked) {
-            dontShow.click();
+          if (dontShow && !dontShow.checked) {
+            if (isVisible(dontShow)) {
+              dontShow.click();
+            } else {
+              var lbl = document.querySelector('label[for="KmsiCheckboxField"]');
+              if (lbl && isVisible(lbl)) {
+                lbl.click();
+              } else {
+                dontShow.checked = true;
+                dontShow.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+            }
           }
-          if (!recentlyTried('__one_auto_kmsi', 8000)) {
+          if (!recentlyTried('__one_auto_kmsi', 3000)) {
             markTried('__one_auto_kmsi');
-            setTimeout(function() { yesBtn.click(); }, 100);
+            setTimeout(function() {
+              var btn = document.querySelector('#idSIButton9');
+              if (!isVisible(btn)) {
+                var btns = document.querySelectorAll('button, input[type="submit"], input[type="button"]');
+                for (var k = 0; k < btns.length; k++) {
+                  var txt = ((btns[k].innerText || btns[k].value || '') + '').trim().toLowerCase();
+                  if (txt === 'yes' && isVisible(btns[k])) {
+                    btn = btns[k];
+                    break;
+                  }
+                }
+              }
+              if (btn && isVisible(btn)) btn.click();
+            }, 120);
           }
           return;
         }

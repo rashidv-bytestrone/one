@@ -77,7 +77,18 @@ fi
 echo "Building ${APP_NAME}.app locally (first build takes ~1-2 minutes)..."
 bash "$WORK_DIR/scripts/package-mac.sh" --app-only
 
-# 5. Install into /Applications (or ~/Applications if /Applications is not writable) and launch
+# 5. Stop any currently running OneApp instance so the updated binary actually launches
+if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
+  echo "Closing running ${APP_NAME} before updating..."
+  osascript -e "tell application \"${APP_NAME}\" to quit" >/dev/null 2>&1 || true
+  for _ in 1 2 3 4 5; do
+    pgrep -x "$APP_NAME" >/dev/null 2>&1 || break
+    sleep 0.4
+  done
+  pkill -x "$APP_NAME" >/dev/null 2>&1 || true
+fi
+
+# 6. Install into /Applications (or ~/Applications if /Applications is not writable) and launch
 INSTALLED_PATH=""
 if [ -w "/Applications" ]; then
   if rm -rf "$INSTALL_DEST" 2>/dev/null && cp -R "$WORK_DIR/dist/${APP_NAME}.app" "$INSTALL_DEST" 2>/dev/null; then
