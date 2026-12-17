@@ -18,42 +18,26 @@ const BRIDGE_JS: &str = r#"
   if (window.__oneBridgeInstalled) return;
   window.__oneBridgeInstalled = true;
 
-  // Persist Group Management (internal.bytestrone.com) and One portal
-  // (one.bytestrone.com) sessionStorage auth keys across WKWebView restarts.
+  // Persist Group Management (internal.bytestrone.com) sessionStorage auth keys
+  // (auth-store and msal.* cache) across WKWebView restarts via localStorage.
   (function installSessionPersistence() {
     var h = (location.hostname || '').toLowerCase();
-    var isInternal = h === 'internal.bytestrone.com';
-    var isPortal = h === 'one.bytestrone.com';
-    if (!isInternal && !isPortal) return;
+    if (h !== 'internal.bytestrone.com') return;
     var PREFIX = '__one_ss_cache:';
     function shouldPersistKey(k) {
       if (!k) return false;
-      var kl = k.toLowerCase();
       if (
         k.indexOf('__one_') === 0 ||
-        kl.indexOf('interaction.status') !== -1 ||
-        kl.indexOf('request.params') !== -1 ||
-        kl.indexOf('request.origin') !== -1 ||
-        kl.indexOf('urlhash') !== -1 ||
-        kl.indexOf('temp.cache') !== -1 ||
-        kl.indexOf('code.verifier') !== -1 ||
-        kl.indexOf('code_verifier') !== -1 ||
-        kl.indexOf('oauth') !== -1 ||
-        kl.indexOf('redirect') !== -1 ||
-        kl === 'state' ||
-        kl === 'nonce'
+        k.indexOf('interaction.status') !== -1 ||
+        k.indexOf('request.params') !== -1 ||
+        k.indexOf('request.origin') !== -1 ||
+        k.indexOf('urlHash') !== -1 ||
+        k.indexOf('temp.cache') !== -1 ||
+        k.indexOf('code.verifier') !== -1
       ) {
         return false;
       }
-      if (k === 'auth-store' || k.indexOf('msal.') === 0 || k.indexOf('msal_') === 0) {
-        return true;
-      }
-      return isPortal && (
-        kl.indexOf('ucs_') === 0 ||
-        kl.indexOf('auth') !== -1 ||
-        kl.indexOf('token') !== -1 ||
-        kl.indexOf('user') !== -1
-      );
+      return k === 'auth-store' || k.indexOf('msal.') === 0 || k.indexOf('msal_') === 0;
     }
     try {
       var ss = window.sessionStorage;
@@ -87,7 +71,6 @@ const BRIDGE_JS: &str = r#"
       }
 
       if (
-        isInternal &&
         restoredAuth &&
         (location.pathname === '/group-management' || location.pathname === '/group-management/') &&
         !location.hash &&
@@ -135,6 +118,114 @@ const BRIDGE_JS: &str = r#"
         }
       };
     } catch (_) {}
+  })();
+
+  // Persist Care JS-readable cookies (ucs_access_token / ucs_refresh_token) safely in
+  // localStorage + document.cookie (never via wry::set_cookie, which forces HttpOnly=true).
+  (function installCareCookiePersistence() {
+    var h = (location.hostname || '').toLowerCase();
+    if (h !== 'one.bytestrone.com') return;
+    var CACHE_KEY = '__one_ucs_cookies';
+    var MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+    function readDocCookies() {
+      var out = {};
+      var raw = document.cookie || '';
+      var parts = raw.split(';');
+      for (var i = 0; i < parts.length; i++) {
+        var idx = parts[i].indexOf('=');
+        if (idx > 0) {
+          var k = parts[i].slice(0, idx).trim();
+          var v = parts[i].slice(idx + 1).trim();
+          if (k === 'ucs_access_token' || k === 'ucs_refresh_token') {
+            out[k] = v;
+          }
+        }
+      }
+      return out;
+    }
+    try {
+      var p = (location.pathname || '').toLowerCase();
+      var loggingOut = sessionStorage.getItem('usd_is_logging_out') === 'true';
+      if (loggingOut || p.indexOf('/care/login') === 0) {
+        localStorage.removeItem(CACHE_KEY);
+      } else if (p.indexOf('/care') === 0) {
+        var cur = readDocCookies();
+        if (!cur.ucs_access_token || !cur.ucs_refresh_token) {
+          var savedRaw = localStorage.getItem(CACHE_KEY);
+          if (savedRaw) {
+            var saved = JSON.parse(savedRaw);
+            if (saved && saved.ts && (Date.now() - saved.ts) < MAX_AGE_MS) {
+              if (!cur.ucs_access_token && saved.ucs_access_token) {
+                document.cookie = 'ucs_access_token=' + saved.ucs_access_token + '; path=/; max-age=604800; SameSite=Strict; Secure';
+              }
+              if (!cur.ucs_refresh_token && saved.ucs_refresh_token) {
+                document.cookie = 'ucs_refresh_token=' + saved.ucs_refresh_token + '; path=/; max-age=604800; SameSite=Strict; Secure';
+              }
+            }
+          }
+        }
+      }
+      setInterval(function() {
+        try {
+          var pathNow = (location.pathname || '').toLowerCase();
+          if (pathNow.indexOf('/care') !== 0) return;
+          if (sessionStorage.getItem('usd_is_logging_out') === 'true' || pathNow.indexOf('/care/login') === 0) {
+            localStorage.removeItem(CACHE_KEY);
+            return;
+          }
+          var cur = readDocCookies();
+          if (cur.ucs_access_token || cur.ucs_refresh_token) {
+            localStorage.setItem(CACHE_KEY, JSON.stringify({
+              ucs_access_token: cur.ucs_access_token || '',
+              ucs_refresh_token: cur.ucs_refresh_token || '',
+              ts: Date.now()
+            }));
+          }
+        } catch (_) {}
+      }, 2000);
+    } catch (_) {}
+  })();
+
+  // Non-PII HTTP error diagnostics for Bytestrone portals
+  (function installHttpErrorDiag() {
+    var h = (location.hostname || '').toLowerCase();
+    if (h !== 'bytestrone.com' && !h.endsWith('.bytestrone.com')) return;
+    function pathOnly(u) {
+      try { return new URL(String(u), location.href).pathname || '/'; } catch (_) { return '/'; }
+    }
+    if (typeof window.fetch === 'function') {
+      var origFetch = window.fetch;
+      window.fetch = function(input) {
+        var reqUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        return origFetch.apply(this, arguments).then(function(resp) {
+          if (resp && resp.status >= 400) {
+            reportDiag('http host=' + h + ' page=' + (location.pathname || '/') + ' api=' + pathOnly(reqUrl) + ' status=' + resp.status);
+          }
+          return resp;
+        });
+      };
+    }
+    if (typeof XMLHttpRequest !== 'undefined') {
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function(m, u) {
+        this.__oneUrl = u;
+        return origOpen.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function() {
+        var xhr = this;
+        xhr.addEventListener('loadend', function() {
+          if (xhr.status >= 400) {
+            reportDiag('http host=' + h + ' page=' + (location.pathname || '/') + ' api=' + pathOnly(xhr.__oneUrl) + ' status=' + xhr.status);
+          }
+        });
+        return origSend.apply(this, arguments);
+      };
+    }
+    window.addEventListener('unhandledrejection', function(e) {
+      var msg = e && e.reason ? (e.reason.message || String(e.reason)) : 'rej';
+      reportDiag('rej host=' + h + ' path=' + (location.pathname || '/') + ' msg=' + String(msg).slice(0, 80));
+    });
   })();
 
   // Keyboard shortcuts forwarded to the native One shell
@@ -672,6 +763,9 @@ impl WebViewPool {
             self.views.insert(app.id.clone(), view);
             self.last_bounds.insert(app.id.clone(), target_bounds);
             self.last_visible.insert(app.id.clone(), visible);
+            if self.views.len() == 1 {
+                self.heal_corrupted_js_cookies();
+            }
             return Ok(());
         }
 
@@ -764,6 +858,24 @@ impl WebViewPool {
         }
     }
 
+    fn heal_corrupted_js_cookies(&mut self) {
+        let Some(any_view) = self.views.values().next() else {
+            return;
+        };
+        let Ok(cookies) = any_view.cookies() else {
+            return;
+        };
+        let mut healed = Vec::new();
+        for c in &cookies {
+            if is_js_cookie_corrupted_httponly(c) && any_view.delete_cookie(c).is_ok() {
+                healed.push(format!("{}:{}", c.domain().unwrap_or(""), c.name()));
+            }
+        }
+        if !healed.is_empty() {
+            log_auth_diag(&format!("heal_cookies deleted=[{}]", healed.join(",")));
+        }
+    }
+
     /// Upgrades session-only Bytestrone, Keycloak, and Microsoft Entra SSO cookies
     /// to 7-day persistent cookies inside WKWebsiteDataStore so users remain logged in
     /// across Cmd+Q, restarts, and machine reboots.
@@ -786,7 +898,17 @@ impl WebViewPool {
         };
         let expires_at = Expiration::DateTime(time::OffsetDateTime::now_utc() + time::Duration::days(7));
         let mut upgraded = Vec::new();
+        let mut healed = Vec::new();
         let mut summary = Vec::new();
+        let persistent_keys: std::collections::HashSet<(String, String)> = cookies
+            .iter()
+            .filter(|c| c.expires_datetime().is_some() || c.max_age().is_some())
+            .filter_map(|c| {
+                let dom = c.domain()?.trim_start_matches('.').to_ascii_lowercase();
+                Some((dom, c.name().to_owned()))
+            })
+            .collect();
+
         for c in &cookies {
             let domain = c.domain().unwrap_or("");
             let persist_state = if c.expires_datetime().is_some() || c.max_age().is_some() {
@@ -797,7 +919,18 @@ impl WebViewPool {
             if domain.contains("bytestrone.com") || domain.contains("microsoftonline.com") {
                 summary.push(format!("{domain}:{}({persist_state})", c.name()));
             }
+            // Auto-heal JS-readable cookies previously corrupted into HttpOnly=true by wry::set_cookie.
+            if is_js_cookie_corrupted_httponly(c) {
+                if any_view.delete_cookie(c).is_ok() {
+                    healed.push(format!("{domain}:{}", c.name()));
+                }
+                continue;
+            }
             if is_persistable_app_session_cookie(c) {
+                let clean_dom = domain.trim_start_matches('.').to_ascii_lowercase();
+                if persistent_keys.contains(&(clean_dom, c.name().to_owned())) {
+                    continue;
+                }
                 let mut updated = c.clone();
                 updated.set_expires(expires_at);
                 if any_view.set_cookie(&updated).is_ok() {
@@ -806,11 +939,12 @@ impl WebViewPool {
             }
         }
         self.last_persist_at = Some(Instant::now());
-        if force || !upgraded.is_empty() {
+        if force || !upgraded.is_empty() || !healed.is_empty() {
             log_auth_diag(&format!(
-                "persist_cookies total={} upgraded=[{}] summary=[{}]",
+                "persist_cookies total={} upgraded=[{}] healed=[{}] summary=[{}]",
                 cookies.len(),
                 upgraded.join(","),
+                healed.join(","),
                 summary.join(",")
             ));
         }
@@ -961,8 +1095,33 @@ fn platform_user_agent() -> Option<String> {
     None
 }
 
+/// Detects JS-readable Bytestrone cookies that were accidentally converted to HttpOnly=true
+/// by wry's `cookie_into_wkwebview` (which passes `"HttpOnly": "FALSE"` to `NSHTTPCookie`).
+fn is_js_cookie_corrupted_httponly(c: &wry::cookie::Cookie<'_>) -> bool {
+    if c.http_only() != Some(true) {
+        return false;
+    }
+    let Some(domain) = c.domain() else {
+        return false;
+    };
+    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+    if domain != "bytestrone.com" && !domain.ends_with(".bytestrone.com") {
+        return false;
+    }
+    matches!(
+        c.name(),
+        "ucs_access_token" | "ucs_refresh_token" | "XSRF-TOKEN"
+    )
+}
+
+/// Only upgrades `HttpOnly` session cookies via `wry::set_cookie`. Non-HttpOnly JS cookies
+/// must NEVER go through `wry::set_cookie` because Apple's `NSHTTPCookie` marks any cookie
+/// with an `"HttpOnly"` key (even `"FALSE"`) as `HttpOnly = YES`.
 fn is_persistable_app_session_cookie(c: &wry::cookie::Cookie<'_>) -> bool {
     if c.expires_datetime().is_some() || c.max_age().is_some() {
+        return false;
+    }
+    if c.http_only() != Some(true) {
         return false;
     }
     let Some(domain) = c.domain() else {
@@ -982,11 +1141,7 @@ fn is_persistable_app_session_cookie(c: &wry::cookie::Cookie<'_>) -> bool {
     if domain != "bytestrone.com" && !domain.ends_with(".bytestrone.com") {
         return false;
     }
-    let allowed_js_cookie = matches!(
-        c.name(),
-        "ucs_access_token" | "ucs_refresh_token" | "XSRF-TOKEN" | "access_token" | "refresh_token"
-    );
-    if c.http_only() != Some(true) && !allowed_js_cookie {
+    if c.path().unwrap_or("").starts_with("/appraisal") {
         return false;
     }
     !matches!(
@@ -998,6 +1153,9 @@ fn is_persistable_app_session_cookie(c: &wry::cookie::Cookie<'_>) -> bool {
             | "OAuth_Token_Request_State"
             | "usd_post_login_redirect"
             | "usd_oauth2_auth_request"
+            | "ucs_access_token"
+            | "ucs_refresh_token"
+            | "XSRF-TOKEN"
     )
 }
 
@@ -1088,7 +1246,10 @@ fn is_shared_sso_or_org_url(raw: &str) -> bool {
 mod tests {
     use wry::cookie::{Cookie, Expiration, time};
 
-    use super::{is_persistable_app_session_cookie, platform_user_agent, sanitize_url_for_log};
+    use super::{
+        is_js_cookie_corrupted_httponly, is_persistable_app_session_cookie, platform_user_agent,
+        sanitize_url_for_log,
+    };
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -1118,7 +1279,23 @@ mod tests {
             .domain("one.bytestrone.com")
             .path("/")
             .build();
-        assert!(is_persistable_app_session_cookie(&ucs_cookie));
+        assert!(!is_persistable_app_session_cookie(&ucs_cookie));
+        assert!(!is_js_cookie_corrupted_httponly(&ucs_cookie));
+
+        let corrupted_ucs = Cookie::build(("ucs_access_token", "x"))
+            .domain("one.bytestrone.com")
+            .path("/")
+            .http_only(true)
+            .build();
+        assert!(!is_persistable_app_session_cookie(&corrupted_ucs));
+        assert!(is_js_cookie_corrupted_httponly(&corrupted_ucs));
+
+        let appraisal_jsession = Cookie::build(("JSESSIONID", "x"))
+            .domain("one.bytestrone.com")
+            .path("/appraisal/api")
+            .http_only(true)
+            .build();
+        assert!(!is_persistable_app_session_cookie(&appraisal_jsession));
 
         let transient_js_cookie = Cookie::build(("usd_post_login_redirect", "x"))
             .domain("one.bytestrone.com")

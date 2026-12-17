@@ -108,6 +108,9 @@ impl OneBytestroneApp {
         if self.config.apps.iter().any(|a| a.id == id) {
             self.config.active_app_id = Some(id.to_owned());
             self.config.save();
+            if self.pool.has_view(id) {
+                self.pending_compositor_refresh = Some(id.to_owned());
+            }
         }
         self.show_quick_switcher = false;
         self.switcher_query.clear();
