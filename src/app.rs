@@ -1251,10 +1251,6 @@ impl App for OneBytestroneApp {
             set_macos_dock_icon(crate::DOCK_ICON_PNG);
         }
         if app.windows().is_empty() {
-            if self.auth_unlocked {
-                self.pool.persist_session_cookies(true);
-            }
-            self.pool.flush_cookies();
             app.quit();
         }
     }

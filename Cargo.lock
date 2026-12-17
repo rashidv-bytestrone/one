@@ -2316,9 +2316,12 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "onebytestrone"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "cpui",
  "directories",
  "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-web-kit",
  "open",
  "serde",
  "serde_json",

@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use cpui::{Rect, Ui, Waker};
 use url::Url;
-use wry::cookie::{Expiration, time};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, Rect as WryRect, WebContext, WebView, WebViewBuilder};
 
@@ -859,26 +858,13 @@ impl WebViewPool {
     }
 
     fn heal_corrupted_js_cookies(&mut self) {
-        let Some(any_view) = self.views.values().next() else {
-            return;
-        };
-        let Ok(cookies) = any_view.cookies() else {
-            return;
-        };
-        let mut healed = Vec::new();
-        for c in &cookies {
-            if is_js_cookie_corrupted_httponly(c) && any_view.delete_cookie(c).is_ok() {
-                healed.push(format!("{}:{}", c.domain().unwrap_or(""), c.name()));
-            }
-        }
-        if !healed.is_empty() {
-            log_auth_diag(&format!("heal_cookies deleted=[{}]", healed.join(",")));
-        }
+        #[cfg(target_os = "macos")]
+        persist_or_heal_macos_cookies_async(false, true);
     }
 
     /// Upgrades session-only Bytestrone, Keycloak, and Microsoft Entra SSO cookies
-    /// to 7-day persistent cookies inside WKWebsiteDataStore so users remain logged in
-    /// across Cmd+Q, restarts, and machine reboots.
+    /// to 7-day persistent cookies inside WKWebsiteDataStore asynchronously so winit's
+    /// macOS event loop is never re-entered while sessions survive Cmd+Q and reboots.
     pub fn persist_session_cookies(&mut self, force: bool) {
         if !self.auto_select_account {
             return;
@@ -889,72 +875,14 @@ impl WebViewPool {
         {
             return;
         }
-        let Some(any_view) = self.views.values().next() else {
-            return;
-        };
-        let Ok(cookies) = any_view.cookies() else {
-            log_auth_diag("persist_cookies: failed to read cookies");
-            return;
-        };
-        let expires_at = Expiration::DateTime(time::OffsetDateTime::now_utc() + time::Duration::days(7));
-        let mut upgraded = Vec::new();
-        let mut healed = Vec::new();
-        let mut summary = Vec::new();
-        let persistent_keys: std::collections::HashSet<(String, String)> = cookies
-            .iter()
-            .filter(|c| c.expires_datetime().is_some() || c.max_age().is_some())
-            .filter_map(|c| {
-                let dom = c.domain()?.trim_start_matches('.').to_ascii_lowercase();
-                Some((dom, c.name().to_owned()))
-            })
-            .collect();
-
-        for c in &cookies {
-            let domain = c.domain().unwrap_or("");
-            let persist_state = if c.expires_datetime().is_some() || c.max_age().is_some() {
-                "P"
-            } else {
-                "S"
-            };
-            if domain.contains("bytestrone.com") || domain.contains("microsoftonline.com") {
-                summary.push(format!("{domain}:{}({persist_state})", c.name()));
-            }
-            // Auto-heal JS-readable cookies previously corrupted into HttpOnly=true by wry::set_cookie.
-            if is_js_cookie_corrupted_httponly(c) {
-                if any_view.delete_cookie(c).is_ok() {
-                    healed.push(format!("{domain}:{}", c.name()));
-                }
-                continue;
-            }
-            if is_persistable_app_session_cookie(c) {
-                let clean_dom = domain.trim_start_matches('.').to_ascii_lowercase();
-                if persistent_keys.contains(&(clean_dom, c.name().to_owned())) {
-                    continue;
-                }
-                let mut updated = c.clone();
-                updated.set_expires(expires_at);
-                if any_view.set_cookie(&updated).is_ok() {
-                    upgraded.push(format!("{domain}:{}", c.name()));
-                }
-            }
-        }
         self.last_persist_at = Some(Instant::now());
-        if force || !upgraded.is_empty() || !healed.is_empty() {
-            log_auth_diag(&format!(
-                "persist_cookies total={} upgraded=[{}] healed=[{}] summary=[{}]",
-                cookies.len(),
-                upgraded.join(","),
-                healed.join(","),
-                summary.join(",")
-            ));
-        }
-    }
 
-    /// Forces an IPC round-trip with the WebKit cookie store so newly issued
-    /// persistent SSO cookies (like ESTSAUTHPERSISTENT) commit before shutdown.
-    pub fn flush_cookies(&self) {
-        if let Some(any_view) = self.views.values().next() {
-            let _ = any_view.cookies();
+        #[cfg(target_os = "macos")]
+        persist_or_heal_macos_cookies_async(true, force);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = force;
         }
     }
 }
@@ -962,7 +890,119 @@ impl WebViewPool {
 impl Drop for WebViewPool {
     fn drop(&mut self) {
         self.persist_session_cookies(true);
-        self.flush_cookies();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn persist_or_heal_macos_cookies_async(upgrade_sessions: bool, log_summary: bool) {
+    use std::collections::HashSet;
+    use std::ptr::NonNull;
+
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{
+        MainThreadMarker, NSArray, NSDate, NSDictionary, NSHTTPCookie, NSHTTPCookieExpires,
+        NSHTTPCookieMaximumAge, NSHTTPCookiePropertyKey, NSHTTPCookieVersion, NSMutableDictionary,
+        NSString, ns_string,
+    };
+    use objc2_web_kit::WKWebsiteDataStore;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+
+    // SAFETY: called on the main thread; completion block runs asynchronously on the main runloop
+    // between winit events so CFRunLoopRunSpecific is never invoked re-entrantly.
+    unsafe {
+        let store = WKWebsiteDataStore::defaultDataStore(mtm);
+        let cookie_store = store.httpCookieStore();
+        let store_for_cb = cookie_store.clone();
+        let discard_key: &NSHTTPCookiePropertyKey = &*(ns_string!("Discard") as *const NSString
+            as *const NSHTTPCookiePropertyKey);
+
+        let block = block2::RcBlock::new(move |cookies_ptr: NonNull<NSArray<NSHTTPCookie>>| {
+            let cookies = cookies_ptr.as_ref();
+            let expires = NSDate::dateWithTimeIntervalSinceNow(7.0 * 86_400.0);
+            let version_0 = ns_string!("0");
+
+            let mut persistent_keys: HashSet<(String, String, String)> = HashSet::new();
+            for cookie in cookies.iter() {
+                if cookie.expiresDate().is_some() {
+                    let dom = cookie
+                        .domain()
+                        .to_string()
+                        .trim_start_matches('.')
+                        .to_ascii_lowercase();
+                    let name = cookie.name().to_string();
+                    let path = cookie.path().to_string();
+                    persistent_keys.insert((dom, name, path));
+                }
+            }
+
+            let mut upgraded = Vec::new();
+            let mut healed = Vec::new();
+            let mut summary = Vec::new();
+
+            for cookie in cookies.iter() {
+                let name = cookie.name().to_string();
+                let domain = cookie.domain().to_string();
+                let path = cookie.path().to_string();
+                let http_only = cookie.isHTTPOnly();
+                let is_session = cookie.expiresDate().is_none();
+
+                if domain.contains("bytestrone.com") || domain.contains("microsoftonline.com") {
+                    let state = if is_session { "S" } else { "P" };
+                    summary.push(format!("{domain}:{name}({state})"));
+                }
+
+                if is_corrupted_js_cookie_parts(&domain, &name, http_only) {
+                    store_for_cb.deleteCookie_completionHandler(&cookie, None);
+                    healed.push(format!("{domain}:{name}"));
+                    continue;
+                }
+
+                if upgrade_sessions
+                    && is_persistable_session_cookie_parts(
+                        &domain, &path, &name, http_only, is_session,
+                    )
+                {
+                    let clean_dom = domain.trim_start_matches('.').to_ascii_lowercase();
+                    if persistent_keys.contains(&(clean_dom, name.clone(), path.clone())) {
+                        continue;
+                    }
+                    let Some(props): Option<Retained<NSDictionary<NSHTTPCookiePropertyKey, AnyObject>>> =
+                        cookie.properties()
+                    else {
+                        continue;
+                    };
+                    let mut_props: Retained<NSMutableDictionary<NSHTTPCookiePropertyKey, AnyObject>> =
+                        msg_send![&*props, mutableCopy];
+                    mut_props.removeObjectForKey(discard_key);
+                    mut_props.removeObjectForKey(NSHTTPCookieMaximumAge);
+                    mut_props.insert(NSHTTPCookieExpires, &*expires);
+                    mut_props.insert(NSHTTPCookieVersion, version_0);
+                    if let Some(updated) = NSHTTPCookie::cookieWithProperties(&mut_props) {
+                        store_for_cb.setCookie_completionHandler(&updated, None);
+                        upgraded.push(format!("{domain}:{name}"));
+                    }
+                }
+            }
+
+            if !healed.is_empty() {
+                log_auth_diag(&format!("heal_cookies deleted=[{}]", healed.join(",")));
+            }
+            if log_summary || !upgraded.is_empty() {
+                log_auth_diag(&format!(
+                    "persist_cookies total={} upgraded=[{}] summary=[{}]",
+                    cookies.len(),
+                    upgraded.join(","),
+                    summary.join(",")
+                ));
+            }
+        });
+
+        cookie_store.getAllCookies(&block);
     }
 }
 
@@ -1097,36 +1137,29 @@ fn platform_user_agent() -> Option<String> {
 
 /// Detects JS-readable Bytestrone cookies that were accidentally converted to HttpOnly=true
 /// by wry's `cookie_into_wkwebview` (which passes `"HttpOnly": "FALSE"` to `NSHTTPCookie`).
-fn is_js_cookie_corrupted_httponly(c: &wry::cookie::Cookie<'_>) -> bool {
-    if c.http_only() != Some(true) {
+fn is_corrupted_js_cookie_parts(domain: &str, name: &str, http_only: bool) -> bool {
+    if !http_only {
         return false;
     }
-    let Some(domain) = c.domain() else {
-        return false;
-    };
     let domain = domain.trim_start_matches('.').to_ascii_lowercase();
     if domain != "bytestrone.com" && !domain.ends_with(".bytestrone.com") {
         return false;
     }
-    matches!(
-        c.name(),
-        "ucs_access_token" | "ucs_refresh_token" | "XSRF-TOKEN"
-    )
+    matches!(name, "ucs_access_token" | "ucs_refresh_token" | "XSRF-TOKEN")
 }
 
-/// Only upgrades `HttpOnly` session cookies via `wry::set_cookie`. Non-HttpOnly JS cookies
-/// must NEVER go through `wry::set_cookie` because Apple's `NSHTTPCookie` marks any cookie
-/// with an `"HttpOnly"` key (even `"FALSE"`) as `HttpOnly = YES`.
-fn is_persistable_app_session_cookie(c: &wry::cookie::Cookie<'_>) -> bool {
-    if c.expires_datetime().is_some() || c.max_age().is_some() {
+/// Only upgrades `HttpOnly` session cookies so JavaScript-managed cookies are never turned
+/// into `HttpOnly` and keep their exact browser attributes.
+fn is_persistable_session_cookie_parts(
+    domain: &str,
+    path: &str,
+    name: &str,
+    http_only: bool,
+    is_session: bool,
+) -> bool {
+    if !is_session || !http_only {
         return false;
     }
-    if c.http_only() != Some(true) {
-        return false;
-    }
-    let Some(domain) = c.domain() else {
-        return false;
-    };
     let domain = domain.trim_start_matches('.').to_ascii_lowercase();
     if domain == "microsoftonline.com"
         || domain.ends_with(".microsoftonline.com")
@@ -1134,18 +1167,18 @@ fn is_persistable_app_session_cookie(c: &wry::cookie::Cookie<'_>) -> bool {
         || domain.ends_with(".live.com")
     {
         return matches!(
-            c.name(),
+            name,
             "ESTSAUTH" | "ESTSAUTHLIGHT" | "stsservicecookie" | "x-ms-gateway-slice"
         );
     }
     if domain != "bytestrone.com" && !domain.ends_with(".bytestrone.com") {
         return false;
     }
-    if c.path().unwrap_or("").starts_with("/appraisal") {
+    if path.starts_with("/appraisal") {
         return false;
     }
     !matches!(
-        c.name(),
+        name,
         "AUTH_SESSION_ID"
             | "AUTH_SESSION_ID_LEGACY"
             | "KC_RESTART"
@@ -1244,10 +1277,8 @@ fn is_shared_sso_or_org_url(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use wry::cookie::{Cookie, Expiration, time};
-
     use super::{
-        is_js_cookie_corrupted_httponly, is_persistable_app_session_cookie, platform_user_agent,
+        is_corrupted_js_cookie_parts, is_persistable_session_cookie_parts, platform_user_agent,
         sanitize_url_for_log,
     };
 
@@ -1261,71 +1292,86 @@ mod tests {
 
     #[test]
     fn persists_only_bytestrone_app_session_cookies() {
-        let jsession = Cookie::build(("JSESSIONID", "x"))
-            .domain("api.bytestrone.com")
-            .path("/")
-            .http_only(true)
-            .build();
-        assert!(is_persistable_app_session_cookie(&jsession));
-
-        let kc_id = Cookie::build(("KEYCLOAK_IDENTITY", "x"))
-            .domain("auth.bytestrone.com")
-            .path("/realms/timesheet-realm/")
-            .http_only(true)
-            .build();
-        assert!(is_persistable_app_session_cookie(&kc_id));
-
-        let ucs_cookie = Cookie::build(("ucs_access_token", "x"))
-            .domain("one.bytestrone.com")
-            .path("/")
-            .build();
-        assert!(!is_persistable_app_session_cookie(&ucs_cookie));
-        assert!(!is_js_cookie_corrupted_httponly(&ucs_cookie));
-
-        let corrupted_ucs = Cookie::build(("ucs_access_token", "x"))
-            .domain("one.bytestrone.com")
-            .path("/")
-            .http_only(true)
-            .build();
-        assert!(!is_persistable_app_session_cookie(&corrupted_ucs));
-        assert!(is_js_cookie_corrupted_httponly(&corrupted_ucs));
-
-        let appraisal_jsession = Cookie::build(("JSESSIONID", "x"))
-            .domain("one.bytestrone.com")
-            .path("/appraisal/api")
-            .http_only(true)
-            .build();
-        assert!(!is_persistable_app_session_cookie(&appraisal_jsession));
-
-        let transient_js_cookie = Cookie::build(("usd_post_login_redirect", "x"))
-            .domain("one.bytestrone.com")
-            .path("/")
-            .build();
-        assert!(!is_persistable_app_session_cookie(&transient_js_cookie));
-
-        let handshake = Cookie::build(("AUTH_SESSION_ID", "x"))
-            .domain("auth.bytestrone.com")
-            .build();
-        assert!(!is_persistable_app_session_cookie(&handshake));
-
-        let ms_session = Cookie::build(("ESTSAUTH", "x"))
-            .domain(".login.microsoftonline.com")
-            .http_only(true)
-            .build();
-        assert!(is_persistable_app_session_cookie(&ms_session));
-
-        let ms_state = Cookie::build(("SignInStateCookie", "x"))
-            .domain(".login.microsoftonline.com")
-            .build();
-        assert!(!is_persistable_app_session_cookie(&ms_state));
-
-        let already_persistent = Cookie::build(("refresh_token", "x"))
-            .domain("internal.bytestrone.com")
-            .expires(Expiration::DateTime(
-                time::OffsetDateTime::now_utc() + time::Duration::days(1),
-            ))
-            .build();
-        assert!(!is_persistable_app_session_cookie(&already_persistent));
+        assert!(is_persistable_session_cookie_parts(
+            "api.bytestrone.com",
+            "/",
+            "JSESSIONID",
+            true,
+            true
+        ));
+        assert!(is_persistable_session_cookie_parts(
+            "auth.bytestrone.com",
+            "/realms/timesheet-realm/",
+            "KEYCLOAK_IDENTITY",
+            true,
+            true
+        ));
+        assert!(!is_persistable_session_cookie_parts(
+            "one.bytestrone.com",
+            "/",
+            "ucs_access_token",
+            false,
+            true
+        ));
+        assert!(!is_corrupted_js_cookie_parts(
+            "one.bytestrone.com",
+            "ucs_access_token",
+            false
+        ));
+        assert!(!is_persistable_session_cookie_parts(
+            "one.bytestrone.com",
+            "/",
+            "ucs_access_token",
+            true,
+            true
+        ));
+        assert!(is_corrupted_js_cookie_parts(
+            "one.bytestrone.com",
+            "ucs_access_token",
+            true
+        ));
+        assert!(!is_persistable_session_cookie_parts(
+            "one.bytestrone.com",
+            "/appraisal/api",
+            "JSESSIONID",
+            true,
+            true
+        ));
+        assert!(!is_persistable_session_cookie_parts(
+            "one.bytestrone.com",
+            "/",
+            "usd_post_login_redirect",
+            false,
+            true
+        ));
+        assert!(!is_persistable_session_cookie_parts(
+            "auth.bytestrone.com",
+            "/",
+            "AUTH_SESSION_ID",
+            true,
+            true
+        ));
+        assert!(is_persistable_session_cookie_parts(
+            ".login.microsoftonline.com",
+            "/",
+            "ESTSAUTH",
+            true,
+            true
+        ));
+        assert!(!is_persistable_session_cookie_parts(
+            ".login.microsoftonline.com",
+            "/",
+            "SignInStateCookie",
+            true,
+            true
+        ));
+        assert!(!is_persistable_session_cookie_parts(
+            "internal.bytestrone.com",
+            "/",
+            "refresh_token",
+            true,
+            false
+        ));
     }
 
     #[test]
