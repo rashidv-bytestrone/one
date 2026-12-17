@@ -17,6 +17,83 @@ const BRIDGE_JS: &str = r#"
   if (window.__oneBridgeInstalled) return;
   window.__oneBridgeInstalled = true;
 
+  // Persist Bytestrone app sessionStorage (such as MSAL cacheLocation: 'sessionStorage'
+  // and auth-store on internal.bytestrone.com) across WKWebView restarts via localStorage.
+  (function installSessionPersistence() {
+    var h = (location.hostname || '').toLowerCase();
+    if (h !== 'bytestrone.com' && !h.endsWith('.bytestrone.com')) return;
+    var PREFIX = '__one_ss_cache:';
+    function isTransientKey(k) {
+      if (!k) return true;
+      return (
+        k.indexOf('__one_') === 0 ||
+        k.indexOf('interaction.status') !== -1 ||
+        k.indexOf('request.params') !== -1 ||
+        k.indexOf('request.origin') !== -1 ||
+        k.indexOf('urlHash') !== -1 ||
+        k.indexOf('temp.cache') !== -1 ||
+        k.indexOf('code.verifier') !== -1
+      );
+    }
+    try {
+      var ss = window.sessionStorage;
+      var ls = window.localStorage;
+      if (!ss || !ls) return;
+      var proto = Storage.prototype;
+      var origSet = proto.setItem;
+      var origRemove = proto.removeItem;
+      var origClear = proto.clear;
+
+      for (var i = 0; i < ls.length; i++) {
+        var lk = ls.key(i);
+        if (lk && lk.indexOf(PREFIX) === 0) {
+          var sk = lk.slice(PREFIX.length);
+          if (!isTransientKey(sk) && ss.getItem(sk) === null) {
+            var val = ls.getItem(lk);
+            if (val !== null) origSet.call(ss, sk, val);
+          }
+        }
+      }
+
+      proto.setItem = function(k, v) {
+        origSet.call(this, k, v);
+        if (this === window.sessionStorage) {
+          try {
+            if (!isTransientKey(k)) {
+              origSet.call(window.localStorage, PREFIX + k, String(v));
+            } else {
+              origRemove.call(window.localStorage, PREFIX + k);
+            }
+          } catch (_) {}
+        }
+      };
+
+      proto.removeItem = function(k) {
+        origRemove.call(this, k);
+        if (this === window.sessionStorage) {
+          try {
+            origRemove.call(window.localStorage, PREFIX + k);
+          } catch (_) {}
+        }
+      };
+
+      proto.clear = function() {
+        origClear.call(this);
+        if (this === window.sessionStorage) {
+          try {
+            var lsRef = window.localStorage;
+            for (var j = lsRef.length - 1; j >= 0; j--) {
+              var key = lsRef.key(j);
+              if (key && key.indexOf(PREFIX) === 0) {
+                origRemove.call(lsRef, key);
+              }
+            }
+          } catch (_) {}
+        }
+      };
+    } catch (_) {}
+  })();
+
   // Keyboard shortcuts forwarded to the native One shell
   window.addEventListener('keydown', function(e) {
     var mod = e.metaKey || e.ctrlKey;
@@ -228,10 +305,12 @@ const BRIDGE_JS: &str = r#"
           return;
         }
 
-        // Once initial sign-in is complete, auto-select a single signed-in account tile if shown.
+        // Once initial sign-in is complete, auto-select a single signed-in account tile
+        // (or the single @bytestrone.com tile when mixed with a personal account).
         var tiles = document.querySelectorAll('#tilesHolder [data-test-id], [role="button"][data-test-id]');
         var byEmail = {};
         var emails = [];
+        var orgEmails = [];
         for (var i = 0; i < tiles.length; i++) {
           var el = tiles[i];
           var id = (el.getAttribute('data-test-id') || '').trim().toLowerCase();
@@ -241,12 +320,16 @@ const BRIDGE_JS: &str = r#"
           if (!byEmail[id]) {
             byEmail[id] = el.closest('[role="button"], .tile, .table') || el;
             emails.push(id);
+            if (id.indexOf('@bytestrone.com') !== -1) {
+              orgEmails.push(id);
+            }
           }
         }
-        reportDiag('ms path=' + pathLower + ' tiles=' + emails.length + ' auto=' + (window.__oneAutoSelectAccount ? 1 : 0) + ' safariUA=' + (hasSafariUa ? 1 : 0));
-        if (window.__oneAutoSelectAccount && emails.length === 1 && !recentlyTried('__one_auto_tile', 8000)) {
+        reportDiag('ms path=' + pathLower + ' tiles=' + emails.length + ' orgTiles=' + orgEmails.length + ' auto=' + (window.__oneAutoSelectAccount ? 1 : 0) + ' safariUA=' + (hasSafariUa ? 1 : 0));
+        var pickedEmail = emails.length === 1 ? emails[0] : (orgEmails.length === 1 ? orgEmails[0] : null);
+        if (window.__oneAutoSelectAccount && pickedEmail && !recentlyTried('__one_auto_tile', 8000)) {
           markTried('__one_auto_tile');
-          byEmail[emails[0]].click();
+          byEmail[pickedEmail].click();
         }
       } else {
         reportDiag('ms path=' + pathLower + ' pw=' + (pwVis ? 1 : 0) + ' otp=' + (otpVis ? 1 : 0) + ' usr=' + (usrVis ? 1 : 0) + ' err=' + (errVis ? 1 : 0) + ' safariUA=' + (hasSafariUa ? 1 : 0));
