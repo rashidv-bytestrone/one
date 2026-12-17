@@ -47,15 +47,37 @@ const BRIDGE_JS: &str = r#"
       var origRemove = proto.removeItem;
       var origClear = proto.clear;
 
+      var restoredAuth = false;
       for (var i = 0; i < ls.length; i++) {
         var lk = ls.key(i);
         if (lk && lk.indexOf(PREFIX) === 0) {
           var sk = lk.slice(PREFIX.length);
           if (shouldPersistKey(sk) && ss.getItem(sk) === null) {
             var val = ls.getItem(lk);
-            if (val !== null) origSet.call(ss, sk, val);
+            if (val !== null) {
+              origSet.call(ss, sk, val);
+              if (sk === 'auth-store') {
+                try {
+                  var parsed = JSON.parse(val);
+                  if (parsed && parsed.state && parsed.state.isAuthenticated) {
+                    restoredAuth = true;
+                  }
+                } catch (_) {}
+              }
+            }
           }
         }
+      }
+
+      if (
+        restoredAuth &&
+        (location.pathname === '/group-management' || location.pathname === '/group-management/') &&
+        !location.hash &&
+        !location.search &&
+        typeof history !== 'undefined' &&
+        typeof history.replaceState === 'function'
+      ) {
+        history.replaceState(null, '', '/group-management/houses/dashboard');
       }
 
       proto.setItem = function(k, v) {
@@ -890,14 +912,18 @@ fn is_persistable_app_session_cookie(c: &wry::cookie::Cookie<'_>) -> bool {
     if c.expires_datetime().is_some() || c.max_age().is_some() {
         return false;
     }
-    if c.http_only() != Some(true) {
-        return false;
-    }
     let Some(domain) = c.domain() else {
         return false;
     };
     let domain = domain.trim_start_matches('.').to_ascii_lowercase();
     if domain != "bytestrone.com" && !domain.ends_with(".bytestrone.com") {
+        return false;
+    }
+    let allowed_js_cookie = matches!(
+        c.name(),
+        "ucs_access_token" | "ucs_refresh_token" | "XSRF-TOKEN"
+    );
+    if c.http_only() != Some(true) && !allowed_js_cookie {
         return false;
     }
     !matches!(
@@ -1023,11 +1049,17 @@ mod tests {
             .build();
         assert!(is_persistable_app_session_cookie(&kc_id));
 
-        let js_cookie = Cookie::build(("ucs_access_token", "x"))
+        let ucs_cookie = Cookie::build(("ucs_access_token", "x"))
             .domain("one.bytestrone.com")
             .path("/")
             .build();
-        assert!(!is_persistable_app_session_cookie(&js_cookie));
+        assert!(is_persistable_app_session_cookie(&ucs_cookie));
+
+        let transient_js_cookie = Cookie::build(("usd_post_login_redirect", "x"))
+            .domain("one.bytestrone.com")
+            .path("/")
+            .build();
+        assert!(!is_persistable_app_session_cookie(&transient_js_cookie));
 
         let handshake = Cookie::build(("AUTH_SESSION_ID", "x"))
             .domain("auth.bytestrone.com")
