@@ -17,15 +17,15 @@ const BRIDGE_JS: &str = r#"
   if (window.__oneBridgeInstalled) return;
   window.__oneBridgeInstalled = true;
 
-  // Persist Bytestrone app sessionStorage (such as MSAL cacheLocation: 'sessionStorage'
-  // and auth-store on internal.bytestrone.com) across WKWebView restarts via localStorage.
+  // Persist Group Management (internal.bytestrone.com) sessionStorage auth keys
+  // (auth-store and msal.* cache) across WKWebView restarts via localStorage.
   (function installSessionPersistence() {
     var h = (location.hostname || '').toLowerCase();
-    if (h !== 'bytestrone.com' && !h.endsWith('.bytestrone.com')) return;
+    if (h !== 'internal.bytestrone.com') return;
     var PREFIX = '__one_ss_cache:';
-    function isTransientKey(k) {
-      if (!k) return true;
-      return (
+    function shouldPersistKey(k) {
+      if (!k) return false;
+      if (
         k.indexOf('__one_') === 0 ||
         k.indexOf('interaction.status') !== -1 ||
         k.indexOf('request.params') !== -1 ||
@@ -33,7 +33,10 @@ const BRIDGE_JS: &str = r#"
         k.indexOf('urlHash') !== -1 ||
         k.indexOf('temp.cache') !== -1 ||
         k.indexOf('code.verifier') !== -1
-      );
+      ) {
+        return false;
+      }
+      return k === 'auth-store' || k.indexOf('msal.') === 0 || k.indexOf('msal_') === 0;
     }
     try {
       var ss = window.sessionStorage;
@@ -48,7 +51,7 @@ const BRIDGE_JS: &str = r#"
         var lk = ls.key(i);
         if (lk && lk.indexOf(PREFIX) === 0) {
           var sk = lk.slice(PREFIX.length);
-          if (!isTransientKey(sk) && ss.getItem(sk) === null) {
+          if (shouldPersistKey(sk) && ss.getItem(sk) === null) {
             var val = ls.getItem(lk);
             if (val !== null) origSet.call(ss, sk, val);
           }
@@ -59,7 +62,7 @@ const BRIDGE_JS: &str = r#"
         origSet.call(this, k, v);
         if (this === window.sessionStorage) {
           try {
-            if (!isTransientKey(k)) {
+            if (shouldPersistKey(k)) {
               origSet.call(window.localStorage, PREFIX + k, String(v));
             } else {
               origRemove.call(window.localStorage, PREFIX + k);
@@ -364,6 +367,7 @@ const BRIDGE_JS: &str = r#"
       }
 
       if (document.readyState === 'loading' || looksLikeTransientLoader()) {
+        reportDiag('app host=' + host + ' path=' + pathLower + ' loading=1 ready=' + document.readyState);
         scheduleCheck(300);
         return;
       }
@@ -373,6 +377,10 @@ const BRIDGE_JS: &str = r#"
       reportAuth('authenticated');
     }
   }
+
+  window.addEventListener('error', function(e) {
+    reportDiag('jserr host=' + (location.hostname || '') + ' path=' + (location.pathname || '') + ' msg=' + String((e && e.message) || 'err').slice(0, 80));
+  });
 
   var scheduled = null;
   function scheduleCheck(delay) {
@@ -882,6 +890,9 @@ fn is_persistable_app_session_cookie(c: &wry::cookie::Cookie<'_>) -> bool {
     if c.expires_datetime().is_some() || c.max_age().is_some() {
         return false;
     }
+    if c.http_only() != Some(true) {
+        return false;
+    }
     let Some(domain) = c.domain() else {
         return false;
     };
@@ -1008,8 +1019,15 @@ mod tests {
         let kc_id = Cookie::build(("KEYCLOAK_IDENTITY", "x"))
             .domain("auth.bytestrone.com")
             .path("/realms/timesheet-realm/")
+            .http_only(true)
             .build();
         assert!(is_persistable_app_session_cookie(&kc_id));
+
+        let js_cookie = Cookie::build(("ucs_access_token", "x"))
+            .domain("one.bytestrone.com")
+            .path("/")
+            .build();
+        assert!(!is_persistable_app_session_cookie(&js_cookie));
 
         let handshake = Cookie::build(("AUTH_SESSION_ID", "x"))
             .domain("auth.bytestrone.com")
