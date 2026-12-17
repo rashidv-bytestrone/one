@@ -1,13 +1,15 @@
+use std::collections::HashSet;
+
 use cpui::{
     App, AppControl, Bitmap, CursorIcon, IconName, Key, Options, Response, Shortcut, Theme, Ui,
     Window,
 };
 
 use crate::config::{
-    AppConfig, AppEntry, AppIcon, BrowserChoice, ThemeMode, build_app_url, default_apps,
-    make_app_id, normalize_slug,
+    AppConfig, AppEntry, AppIcon, ThemeMode, build_app_url, default_apps, make_app_id,
+    normalize_slug,
 };
-use crate::launcher::{LaunchOutcome, open_or_focus_app};
+use crate::webview::{AuthPageState, WebEvent, WebViewPool};
 
 const DEFAULT_TOP_BAR_HEIGHT: f32 = 40.0;
 
@@ -44,114 +46,81 @@ impl AppFormState {
 
 pub struct OneBytestroneApp {
     config: AppConfig,
+    pool: WebViewPool,
     logo: Option<Bitmap>,
     dock_icon_applied: bool,
     toolbar_applied: bool,
+    loading_ids: HashSet<String>,
+    current_urls: std::collections::HashMap<String, String>,
+    auth_unlocked: bool,
+    auth_status_label: String,
+    show_quick_switcher: bool,
     switcher_query: String,
     form: AppFormState,
+    webview_error: Option<String>,
     appearance_applied: bool,
+    confirm_sign_out: bool,
     top_bar_hint: Option<&'static str>,
-    last_status: Option<String>,
+    pending_compositor_refresh: Option<String>,
 }
 
 impl OneBytestroneApp {
     pub fn new(logo: Option<Bitmap>) -> Self {
         let config = AppConfig::load();
+        let auto_select = config.has_signed_in;
+        let auth_unlocked = config.has_signed_in;
+        let auth_status_label = if config.has_signed_in {
+            "Signed in with Microsoft".to_owned()
+        } else {
+            "Sign in with Microsoft (choose 'Yes' on 'Stay signed in?')".to_owned()
+        };
         Self {
             config,
+            pool: WebViewPool::new(auto_select),
             logo,
             dock_icon_applied: false,
             toolbar_applied: false,
+            loading_ids: HashSet::new(),
+            current_urls: std::collections::HashMap::new(),
+            auth_unlocked,
+            auth_status_label,
+            show_quick_switcher: false,
             switcher_query: String::new(),
             form: AppFormState::default(),
+            webview_error: None,
             appearance_applied: false,
+            confirm_sign_out: false,
             top_bar_hint: None,
-            last_status: None,
+            pending_compositor_refresh: None,
         }
     }
 
-    fn selected_browser(&self) -> Option<BrowserChoice> {
-        self.config.browser
+    fn active_app(&self) -> Option<&AppEntry> {
+        let id = self.config.active_app_id.as_deref()?;
+        self.config
+            .apps
+            .iter()
+            .find(|a| a.id == id)
+            .or_else(|| self.config.apps.first())
     }
 
-    fn launch_app(&mut self, ui: &mut Ui<'_>, id: &str) {
-        let Some(app) = self.config.apps.iter().find(|a| a.id == id).cloned() else {
-            return;
-        };
-        self.config.active_app_id = Some(id.to_owned());
-        self.config.save();
-
-        let browser = self.selected_browser().unwrap_or(BrowserChoice::Safari);
-        match open_or_focus_app(browser, &app) {
-            Ok(LaunchOutcome::FocusedExistingTab) => {
-                let msg = format!("Switched to {} in {}", app.name, browser.label());
-                self.last_status = Some(msg.clone());
-                ui.toast(&msg).success();
-            }
-            Ok(LaunchOutcome::OpenedNewTab) => {
-                let msg = format!("Opened {} in {}", app.name, browser.label());
-                self.last_status = Some(msg.clone());
-                ui.toast(&msg).success();
-            }
-            Err(err) => {
-                self.last_status = Some(err.clone());
-                ui.toast("Could not open app").description(err).danger();
-            }
+    fn activate_app(&mut self, id: &str) {
+        if self.config.apps.iter().any(|a| a.id == id) {
+            self.config.active_app_id = Some(id.to_owned());
+            self.config.save();
         }
+        self.show_quick_switcher = false;
+        self.switcher_query.clear();
     }
 
-    fn launch_all_apps(&mut self, ui: &mut Ui<'_>) {
-        let Some(browser) = self.selected_browser() else {
-            return;
-        };
-        let apps = self.config.apps.clone();
-        if apps.is_empty() {
-            return;
-        }
-        let mut opened = 0usize;
-        let mut focused = 0usize;
-        let mut first_err: Option<String> = None;
-        for app in &apps {
-            match open_or_focus_app(browser, app) {
-                Ok(LaunchOutcome::OpenedNewTab) => opened += 1,
-                Ok(LaunchOutcome::FocusedExistingTab) => focused += 1,
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            ui.toast("Could not open all apps").description(err).danger();
-        } else {
-            let msg = format!(
-                "Ready in {}: {} opened, {} already open",
-                browser.label(),
-                opened,
-                focused
-            );
-            self.last_status = Some(msg.clone());
-            ui.toast("Bytestrone apps ready").description(msg).success();
-        }
-    }
-
-    fn launch_by_index(&mut self, ui: &mut Ui<'_>, index_1_based: usize) {
+    fn activate_by_index(&mut self, index_1_based: usize) {
         if let Some(app) = index_1_based
             .checked_sub(1)
             .and_then(|idx| self.config.apps.get(idx))
         {
             let id = app.id.clone();
-            self.launch_app(ui, &id);
+            self.activate_app(&id);
         }
-    }
-
-    fn select_browser(&mut self, ui: &mut Ui<'_>, choice: BrowserChoice) {
-        self.config.browser = Some(choice);
-        self.config.save();
-        let msg = format!("Using {} for Bytestrone apps", choice.label());
-        self.last_status = Some(msg.clone());
-        ui.toast("Browser saved").description(msg).success();
     }
 
     fn open_add_app_window(&mut self, ui: &mut Ui<'_>, prefill_slug: &str) {
@@ -173,7 +142,8 @@ impl OneBytestroneApp {
     }
 
     fn open_manage_window(&mut self, ui: &mut Ui<'_>) {
-        let options = Options::new("Settings & Apps")
+        self.confirm_sign_out = false;
+        let options = Options::new("Apps & Microsoft Session")
             .size(560, 520)
             .min_size(460, 400)
             .parent(Window::MAIN);
@@ -188,9 +158,107 @@ impl OneBytestroneApp {
         Window::named("manage_apps")
     }
 
+    fn process_web_events(&mut self, ui: &mut Ui<'_>) {
+        for event in self.pool.drain_events() {
+            match event {
+                WebEvent::PageStarted { app_id, url } => {
+                    crate::webview::log_page_event("start", &app_id, &url);
+                    self.loading_ids.insert(app_id.clone());
+                    self.current_urls.insert(app_id, url);
+                }
+                WebEvent::PageFinished { app_id, url } => {
+                    crate::webview::log_page_event("finish", &app_id, &url);
+                    let is_active = self.config.active_app_id.as_deref() == Some(app_id.as_str());
+                    self.loading_ids.remove(&app_id);
+                    self.current_urls.insert(app_id.clone(), url);
+                    if is_active && self.auth_unlocked {
+                        self.pending_compositor_refresh = Some(app_id);
+                        self.pool.persist_session_cookies(false);
+                        ui.request_repaint();
+                    }
+                }
+                WebEvent::AuthState { app_id, state }
+                    if self.config.active_app_id.as_deref() == Some(app_id.as_str()) =>
+                {
+                    match state {
+                    AuthPageState::MicrosoftLogin => {
+                        self.auth_status_label =
+                            "Complete Microsoft sign-in to unlock all apps".to_owned();
+                    }
+                    AuthPageState::AppLoginScreen => {
+                        self.auth_status_label =
+                            "Signing in with your Microsoft account…".to_owned();
+                    }
+                    AuthPageState::Authenticated => {
+                        let was_signed_in = self.config.has_signed_in;
+                        let was_unlocked = self.auth_unlocked;
+                        self.auth_unlocked = true;
+                        self.auth_status_label = "Signed in with Microsoft".to_owned();
+                        if !was_unlocked {
+                            self.pending_compositor_refresh = Some(app_id.clone());
+                            ui.request_repaint();
+                        }
+                        if !was_signed_in {
+                            self.config.has_signed_in = true;
+                            self.config.save();
+                            ui.toast("Signed in with Microsoft")
+                                .description("All Bytestrone apps are now unlocked.")
+                                .success();
+                        }
+                        self.pool.set_auto_select_account(true);
+                        self.pool.persist_session_cookies(true);
+                    }
+                    }
+                }
+                WebEvent::AuthState { .. } => {}
+                WebEvent::OpenedExternal(url) => {
+                    ui.toast("Opened in default browser").description(url);
+                }
+                WebEvent::Shortcut(cmd) => match cmd.as_str() {
+                    "quick_switcher" if self.auth_unlocked => {
+                        self.show_quick_switcher = !self.show_quick_switcher;
+                        if self.show_quick_switcher {
+                            self.switcher_query.clear();
+                            self.pool.hide_all();
+                        }
+                    }
+                    "add_app" if self.auth_unlocked => {
+                        self.open_add_app_window(ui, "");
+                    }
+                    "reload" => {
+                        if let Some(id) = self.config.active_app_id.clone() {
+                            self.pool.reload(&id);
+                        }
+                    }
+                    s if self.auth_unlocked && s.starts_with("switch_") => {
+                        if let Ok(num) = s["switch_".len()..].parse::<usize>() {
+                            self.activate_by_index(num);
+                        }
+                    }
+                    s if s.starts_with("diag:") => {
+                        crate::webview::log_auth_diag(s);
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
     fn handle_cpui_shortcuts(&mut self, ui: &mut Ui<'_>) {
-        if self.config.browser.is_none() {
+        if ui.shortcut_pressed(Shortcut::command('r'))
+            && let Some(id) = self.config.active_app_id.clone()
+        {
+            self.pool.reload(&id);
+        }
+        if !self.auth_unlocked {
             return;
+        }
+        if ui.shortcut_pressed(Shortcut::command('k')) {
+            self.show_quick_switcher = !self.show_quick_switcher;
+            if self.show_quick_switcher {
+                self.switcher_query.clear();
+                self.pool.hide_all();
+            }
         }
         if let Some(shift_n) = Shortcut::parse("mod-shift-n")
             && ui.shortcut_pressed(shift_n)
@@ -199,13 +267,11 @@ impl OneBytestroneApp {
         }
         for (idx, ch) in ('1'..='9').enumerate() {
             if ui.shortcut_pressed(Shortcut::command(ch)) {
-                self.launch_by_index(ui, idx + 1);
+                self.activate_by_index(idx + 1);
             }
         }
-        if ui.shortcut_pressed(Shortcut::command(',')) {
-            self.open_manage_window(ui);
-        }
-        if !self.switcher_query.is_empty() && ui.key_pressed(Key::Escape) {
+        if self.show_quick_switcher && ui.key_pressed(Key::Escape) {
+            self.show_quick_switcher = false;
             self.switcher_query.clear();
         }
     }
@@ -222,11 +288,15 @@ impl OneBytestroneApp {
             }
         }
 
+        self.process_web_events(ui);
         self.handle_cpui_shortcuts(ui);
 
-        let window_title = match self.selected_browser() {
-            None => "Choose Browser — OneApp".to_owned(),
-            Some(browser) => format!("OneApp · {}", browser.label()),
+        let window_title = if !self.auth_unlocked {
+            "Sign in with Microsoft — OneApp".to_owned()
+        } else {
+            self.active_app()
+                .map(|a| format!("{} — OneApp", a.name))
+                .unwrap_or_else(|| "OneApp".to_owned())
         };
         ui.set_title(&window_title);
 
@@ -240,26 +310,39 @@ impl OneBytestroneApp {
         let right_pad = insets.right.max(10.0);
 
         ui.column().fill().children(|ui| {
-            if self.config.browser.is_none() {
-                self.render_onboarding_top_bar(ui, row_h, left_pad, right_pad);
-                ui.separator();
-                self.render_browser_onboarding(ui);
-            } else {
+            // Single integrated top bar (zero extra sidebar); hides app tabs until Microsoft login completes.
+            if self.auth_unlocked {
                 self.render_top_bar(ui, row_h, left_pad, right_pad);
-                ui.separator();
-                self.render_launcher_hub(ui);
+            } else {
+                self.render_login_gate_bar(ui, row_h, left_pad, right_pad);
+            }
+            ui.separator();
+
+            // Main content area: either Quick Switcher / App Hub OR active WebView viewport.
+            if self.auth_unlocked && self.show_quick_switcher {
+                self.pool.hide_all();
+                self.render_quick_switcher(ui);
+            } else {
+                self.render_webview_viewport(ui);
             }
         });
     }
 
-    fn render_onboarding_top_bar(
+    fn render_login_gate_bar(
         &mut self,
         ui: &mut Ui<'_>,
         row_height: f32,
         left_pad: f32,
         right_pad: f32,
     ) {
+        let active_id = self.config.active_app_id.clone();
+        let active_loading = active_id
+            .as_ref()
+            .is_some_and(|id| self.loading_ids.contains(id));
+
+        let mut nav_reload = false;
         let mut cycle_theme = false;
+        let mut reset_auth = false;
         let mut hovered_hint: Option<&'static str> = None;
 
         ui.row()
@@ -277,14 +360,34 @@ impl OneBytestroneApp {
                     } else {
                         ui.icon(IconName::ShieldCheck).size(15);
                     }
-                    ui.text("OneApp").text_sm().font_bold();
-                    ui.badge("Browser Setup");
-                    if let Some(hint) = self.top_bar_hint {
-                        ui.text(hint).text_sm().muted().truncate();
+                    if active_loading {
+                        ui.spinner().size(14);
                     }
+                    ui.text("OneApp").text_sm().font_bold();
+                    ui.badge("Microsoft Sign-In");
+                    ui.text(self.top_bar_hint.unwrap_or(self.auth_status_label.as_str()))
+                        .text_sm()
+                        .muted()
+                        .truncate();
                 });
 
                 ui.row().w_fill().h_fill().drag_window();
+
+                let reload_btn = top_bar_icon_button(ui, IconName::Refresh);
+                if reload_btn.hovered() {
+                    hovered_hint = Some("Reload sign-in page (⌘R)");
+                }
+                if reload_btn.clicked() {
+                    nav_reload = true;
+                }
+
+                let reset_btn = ui.button("Reset Session").ghost().small().response();
+                if reset_btn.hovered() {
+                    hovered_hint = Some("Clear cached cookies and restart sign-in");
+                }
+                if reset_btn.clicked() {
+                    reset_auth = true;
+                }
 
                 let theme_btn = top_bar_icon_button(ui, self.config.theme.icon());
                 if theme_btn.hovered() {
@@ -299,96 +402,19 @@ impl OneBytestroneApp {
             self.top_bar_hint = hovered_hint;
             ui.request_repaint();
         }
+        if nav_reload && let Some(id) = active_id {
+            self.pool.reload(&id);
+        }
+        if reset_auth {
+            let active = self.active_app().cloned();
+            self.config.has_signed_in = false;
+            self.config.save();
+            self.pool.sign_out_all(active.as_ref());
+        }
         if cycle_theme {
             self.config.theme = self.config.theme.next();
             self.config.save();
             ui.set_appearance(self.config.theme.to_appearance());
-        }
-    }
-
-    fn render_browser_onboarding(&mut self, ui: &mut Ui<'_>) {
-        let mut picked: Option<BrowserChoice> = None;
-        let edge_installed = BrowserChoice::Edge.is_installed();
-
-        ui.scroll().fill().p(32).children(|ui| {
-            ui.column()
-                .w_fill()
-                .max_w(680)
-                .self_center()
-                .gap(20)
-                .children(|ui| {
-                    ui.row().w_fill().items_center().gap(14).children(|ui| {
-                        if let Some(logo) = &self.logo {
-                            ui.image(logo).size(40, 44).alt("OneApp");
-                        }
-                        ui.column().gap(4).children(|ui| {
-                            ui.title("Choose Your Browser");
-                            ui.text("OneApp opens and switches between Bytestrone portals in your browser so macOS Platform SSO keeps you signed in automatically.")
-                                .text_sm()
-                                .muted();
-                        });
-                    });
-
-                    ui.column().w_fill().gap(12).children(|ui| {
-                        for choice in BrowserChoice::ALL {
-                            let installed = choice.is_installed();
-                            let is_recommended = (edge_installed && choice == BrowserChoice::Edge)
-                                || (!edge_installed && choice == BrowserChoice::Safari);
-                            let theme = ui.theme();
-
-                            ui.key(choice.label(), |ui| {
-                                let (_, card_resp) = ui
-                                    .card()
-                                    .p(16)
-                                    .gap(8)
-                                    .when(is_recommended, |c| c.border(1.5, theme.accent))
-                                    .children_with_response(|ui| {
-                                        ui.row().w_fill().items_center().gap(8).children(|ui| {
-                                            ui.icon(IconName::ExternalLink);
-                                            ui.heading(choice.label());
-                                            if is_recommended {
-                                                ui.badge("Recommended").primary();
-                                            }
-                                            if !installed {
-                                                ui.badge("Not Installed");
-                                            }
-                                            ui.spacer();
-                                            let btn_label = if installed {
-                                                format!("Use {}", choice.label())
-                                            } else {
-                                                "Unavailable".to_owned()
-                                            };
-                                            let mut btn = ui
-                                                .button(btn_label)
-                                                .small()
-                                                .disabled(!installed);
-                                            if is_recommended && installed {
-                                                btn = btn.primary();
-                                            } else {
-                                                btn = btn.outline();
-                                            }
-                                            if btn.clicked() && installed {
-                                                picked = Some(choice);
-                                            }
-                                        });
-                                        ui.text(choice.description()).text_sm().muted();
-                                    });
-
-                                if card_resp.clicked() && installed && picked.is_none() {
-                                    picked = Some(choice);
-                                }
-                            });
-                        }
-                    });
-
-                    ui.text("You can change your browser anytime in Settings.")
-                        .text_sm()
-                        .muted();
-                });
-        });
-
-        if let Some(choice) = picked {
-            self.select_browser(ui, choice);
         }
     }
 
@@ -402,14 +428,18 @@ impl OneBytestroneApp {
         let mut clicked_app_id: Option<String> = None;
         let mut open_add = false;
         let mut open_manage = false;
+        let mut toggle_switcher = false;
         let mut cycle_theme = false;
+        let mut nav_back = false;
+        let mut nav_forward = false;
+        let mut nav_reload = false;
+        let mut nav_home = false;
         let mut hovered_hint: Option<&'static str> = None;
 
         let active_id = self.config.active_app_id.clone();
-        let browser_label = self
-            .selected_browser()
-            .unwrap_or(BrowserChoice::Safari)
-            .label();
+        let active_loading = active_id
+            .as_ref()
+            .is_some_and(|id| self.loading_ids.contains(id));
 
         ui.row()
             .w_fill()
@@ -426,13 +456,15 @@ impl OneBytestroneApp {
                     });
                 }
 
-                // Reorderable horizontal quick-launch tabs aligned with traffic lights
+                // Reorderable horizontal app switcher tabs aligned with traffic lights
                 let moved = ui
                     .reorderable(&mut self.config.apps, |app| app.id.clone())
                     .row()
                     .gap(4)
                     .show(|ui, app, item| {
-                        let is_active = active_id.as_deref() == Some(app.id.as_str());
+                        let is_active = active_id.as_deref() == Some(app.id.as_str())
+                            && !self.show_quick_switcher;
+                        let is_loading = self.loading_ids.contains(&app.id);
                         let theme = ui.theme();
 
                         let text_col = if is_active || item.hovered() {
@@ -457,7 +489,11 @@ impl OneBytestroneApp {
                         }
 
                         pill.children(|ui| {
-                            ui.icon(app.icon.icon_name()).size(14);
+                            if is_loading {
+                                ui.spinner().size(13);
+                            } else {
+                                ui.icon(app.icon.icon_name()).size(14);
+                            }
                             ui.text(&app.name).text_sm().when(is_active, |t| t.font_bold());
                         });
 
@@ -470,6 +506,7 @@ impl OneBytestroneApp {
                     self.config.save();
                 }
 
+                // "+" Add App button right next to app tabs (inline hint avoids WebView clipping)
                 let add_btn = top_bar_icon_button(ui, IconName::Plus);
                 if add_btn.hovered() {
                     hovered_hint = Some("Add new app by slug (⌘⇧N)");
@@ -478,33 +515,73 @@ impl OneBytestroneApp {
                     open_add = true;
                 }
 
-                ui.row()
-                    .w_fill()
-                    .h_fill()
-                    .drag_window()
-                    .items_center()
-                    .pl(4)
-                    .children(|ui| {
-                        if let Some(hint) = self.top_bar_hint {
-                            ui.text(hint).text_sm().muted().truncate();
-                        } else if let Some(status) = &self.last_status {
-                            ui.text(status).text_sm().muted().truncate();
-                        }
-                    });
+                // Flexible draggable window titlebar spacer (also hosts crisp inline hover hints)
+                ui.row().w_fill().h_fill().drag_window().items_center().pl(4).children(|ui| {
+                    if let Some(hint) = self.top_bar_hint {
+                        ui.text(hint).text_sm().muted().truncate();
+                    } else if let Some(app) = self.active_app()
+                        && active_loading
+                    {
+                        ui.text(format_args!("Loading {}…", app.name))
+                            .text_sm()
+                            .muted()
+                            .truncate();
+                    }
+                });
 
-                let browser_btn = ui
-                    .button(browser_label)
-                    .icon(IconName::ExternalLink)
+                // Compact browser navigation for active app
+                ui.row().gap(2).items_center().children(|ui| {
+                    let back_btn = top_bar_icon_button(ui, IconName::ArrowLeft);
+                    if back_btn.hovered() {
+                        hovered_hint = Some("Back");
+                    }
+                    if back_btn.clicked() {
+                        nav_back = true;
+                    }
+
+                    let fwd_btn = top_bar_icon_button(ui, IconName::ArrowRight);
+                    if fwd_btn.hovered() {
+                        hovered_hint = Some("Forward");
+                    }
+                    if fwd_btn.clicked() {
+                        nav_forward = true;
+                    }
+
+                    let reload_btn = top_bar_icon_button(ui, IconName::Refresh);
+                    if reload_btn.hovered() {
+                        hovered_hint = Some("Reload (⌘R)");
+                    }
+                    if reload_btn.clicked() {
+                        nav_reload = true;
+                    }
+
+                    let home_btn = top_bar_icon_button(ui, IconName::Home);
+                    if home_btn.hovered() {
+                        hovered_hint = Some("Go to app home");
+                    }
+                    if home_btn.clicked() {
+                        nav_home = true;
+                    }
+                });
+
+                ui.vertical_separator();
+
+                // Quick Switcher / App Hub button (⌘K)
+                let switcher_btn = ui
+                    .button("Apps")
+                    .icon(IconName::Search)
                     .small()
-                    .outline()
+                    .when(self.show_quick_switcher, |b| b.primary())
+                    .when(!self.show_quick_switcher, |b| b.outline())
                     .response();
-                if browser_btn.hovered() {
-                    hovered_hint = Some("Switch browser or manage apps (⌘,)");
+                if switcher_btn.hovered() {
+                    hovered_hint = Some("Quick Switcher & App Hub (⌘K)");
                 }
-                if browser_btn.clicked() {
-                    open_manage = true;
+                if switcher_btn.clicked() {
+                    toggle_switcher = true;
                 }
 
+                // Theme quick cycle
                 let theme_btn = top_bar_icon_button(ui, self.config.theme.icon());
                 if theme_btn.hovered() {
                     hovered_hint = Some(self.config.theme.label());
@@ -513,9 +590,10 @@ impl OneBytestroneApp {
                     cycle_theme = true;
                 }
 
+                // Manage Apps & Microsoft SSO settings
                 let settings_btn = top_bar_icon_button(ui, IconName::Settings);
                 if settings_btn.hovered() {
-                    hovered_hint = Some("Settings & configured apps (⌘,)");
+                    hovered_hint = Some("Manage apps & Microsoft SSO");
                 }
                 if settings_btn.clicked() {
                     open_manage = true;
@@ -528,7 +606,7 @@ impl OneBytestroneApp {
         }
 
         if let Some(id) = clicked_app_id {
-            self.launch_app(ui, &id);
+            self.activate_app(&id);
         }
         if open_add {
             self.open_add_app_window(ui, "");
@@ -536,15 +614,93 @@ impl OneBytestroneApp {
         if open_manage {
             self.open_manage_window(ui);
         }
+        if toggle_switcher {
+            self.show_quick_switcher = !self.show_quick_switcher;
+            if self.show_quick_switcher {
+                self.switcher_query.clear();
+                self.pool.hide_all();
+            }
+        }
         if cycle_theme {
             self.config.theme = self.config.theme.next();
             self.config.save();
             ui.set_appearance(self.config.theme.to_appearance());
         }
+        if let Some(app) = self.active_app().cloned() {
+            if nav_back {
+                self.pool.go_back(&app.id);
+            }
+            if nav_forward {
+                self.pool.go_forward(&app.id);
+            }
+            if nav_reload {
+                self.pool.reload(&app.id);
+            }
+            if nav_home {
+                self.pool.load_home(&app);
+            }
+        }
     }
 
-    fn render_launcher_hub(&mut self, ui: &mut Ui<'_>) {
-        let browser = self.selected_browser().unwrap_or(BrowserChoice::Safari);
+    fn render_webview_viewport(&mut self, ui: &mut Ui<'_>) {
+        let Some(active_app) = self.active_app().cloned() else {
+            self.pool.hide_all();
+            ui.column().fill().center().gap(12).children(|ui| {
+                ui.empty("No apps configured")
+                    .description("Add your first Bytestrone app using its slug.")
+                    .icon(IconName::Modules);
+                if ui.button("Add App").icon(IconName::Plus).primary().clicked() {
+                    self.open_add_app_window(ui, "");
+                }
+            });
+            return;
+        };
+
+        if let Some(refresh_id) = self.pending_compositor_refresh.as_deref()
+            && refresh_id == active_app.id
+            && !self.show_quick_switcher
+        {
+            self.pool.refresh_compositor(ui, &active_app.id);
+            self.pending_compositor_refresh = None;
+        }
+        let has_view = self.pool.has_view(&active_app.id);
+        let (_, viewport_resp): ((), Response) =
+            ui.column().fill().center().gap(10).children_with_response(|ui| {
+                if let Some(err) = &self.webview_error {
+                    ui.alert(err).danger();
+                } else if !has_view {
+                    if let Some(logo) = &self.logo {
+                        ui.image(logo).size(44, 49).alt("One");
+                    }
+                    ui.spinner();
+                    ui.heading(&active_app.name);
+                    ui.text(active_app.url()).text_sm().muted();
+                    ui.text("Sharing your Microsoft Entra ID session across all apps")
+                        .text_sm()
+                        .muted();
+                }
+            });
+
+        let rect = viewport_resp.rect();
+        if rect.w < 4.0 || rect.h < 4.0 {
+            // Wait for first layout pass to settle so `Response::rect()` has real dimensions.
+            ui.request_repaint();
+            return;
+        }
+
+        // Hide the WebView while a modal child window has focus? On macOS/Windows child windows
+        // float cleanly above the main window, so keeping the WebView visible is fine.
+        let waker = ui.waker();
+        match self
+            .pool
+            .ensure_and_sync(ui, &active_app, rect, true, &waker)
+        {
+            Ok(()) => self.webview_error = None,
+            Err(err) => self.webview_error = Some(format!("WebView error: {err}")),
+        }
+    }
+
+    fn render_quick_switcher(&mut self, ui: &mut Ui<'_>) {
         let query = self.switcher_query.trim().to_ascii_lowercase();
         let matches: Vec<(usize, AppEntry)> = self
             .config
@@ -562,48 +718,34 @@ impl OneBytestroneApp {
         let mut pick_id: Option<String> = None;
         let mut edit_app: Option<AppEntry> = None;
         let mut open_add_with: Option<String> = None;
-        let mut open_all = false;
-        let mut open_settings = false;
+        let mut close_switcher = false;
 
-        ui.scroll().fill().p(28).children(|ui| {
+        ui.scroll().fill().p(32).children(|ui| {
             ui.column()
                 .w_fill()
-                .max_w(820)
+                .max_w(780)
                 .self_center()
-                .gap(18)
+                .gap(20)
                 .children(|ui| {
                     ui.row().w_fill().items_center().gap(12).children(|ui| {
                         if let Some(logo) = &self.logo {
-                            ui.image(logo).size(30, 33).alt("OneApp");
+                            ui.image(logo).size(28, 31).alt("One");
                         }
                         ui.column().gap(2).children(|ui| {
-                            ui.title("Bytestrone Apps");
-                            ui.text(format!(
-                                "Open or jump directly to existing tabs in {}. Platform SSO keeps you signed in.",
-                                browser.label()
-                            ))
-                            .text_sm()
-                            .muted();
+                            ui.title("App Hub & Quick Switcher");
+                            ui.text("Switch instantly across Bytestrone apps with one Microsoft login.")
+                                .text_sm()
+                                .muted();
                         });
                         ui.spacer();
-                        if !self.config.apps.is_empty()
-                            && ui
-                                .button("Open All")
-                                .icon(IconName::ExternalLink)
-                                .outline()
-                                .small()
-                                .clicked()
-                        {
-                            open_all = true;
-                        }
                         if ui
-                            .button("Add App")
-                            .icon(IconName::Plus)
-                            .primary()
+                            .button("Close")
+                            .icon(IconName::Close)
+                            .ghost()
                             .small()
                             .clicked()
                         {
-                            open_add_with = Some(String::new());
+                            close_switcher = true;
                         }
                     });
 
@@ -612,6 +754,7 @@ impl OneBytestroneApp {
                         .placeholder("Search apps by name or slug (e.g. timesheet, care)…")
                         .icon(IconName::Search)
                         .clearable()
+                        .autofocus()
                         .w_fill();
                     if search.submitted() {
                         if let Some((_, first)) = matches.first() {
@@ -668,7 +811,7 @@ impl OneBytestroneApp {
                                                 .truncate();
                                             ui.row().w_fill().items_center().gap(6).children(|ui| {
                                                 if is_active {
-                                                    ui.badge("Recent").primary();
+                                                    ui.badge("Active").primary();
                                                 } else {
                                                     ui.badge("Open");
                                                 }
@@ -693,6 +836,7 @@ impl OneBytestroneApp {
                                 });
                             }
 
+                            // "+ Add New App" card
                             let (_, add_resp) = ui.card().p(16).gap(8).center().children_with_response(|ui| {
                                 ui.icon(IconName::PlusCircle);
                                 ui.heading("Add New App");
@@ -703,40 +847,21 @@ impl OneBytestroneApp {
                             }
                         });
                     }
-
-                    ui.card().p(12).children(|ui| {
-                        ui.row().w_fill().items_center().gap(8).children(|ui| {
-                            ui.icon(IconName::ShieldCheck);
-                            ui.text(format!("Browser: {}", browser.label()))
-                                .text_sm()
-                                .font_bold();
-                            ui.text("· Tabs reuse your Microsoft Entra Platform SSO session.")
-                                .text_sm()
-                                .muted()
-                                .truncate();
-                            ui.spacer();
-                            if ui.button("Change Browser").ghost().small().clicked() {
-                                open_settings = true;
-                            }
-                        });
-                    });
                 });
         });
 
-        if let Some(id) = pick_id {
-            self.launch_app(ui, &id);
+        if close_switcher {
+            self.show_quick_switcher = false;
+            self.switcher_query.clear();
         }
-        if open_all {
-            self.launch_all_apps(ui);
+        if let Some(id) = pick_id {
+            self.activate_app(&id);
         }
         if let Some(app) = edit_app {
             self.open_edit_app_window(ui, &app);
         }
         if let Some(slug) = open_add_with {
             self.open_add_app_window(ui, &slug);
-        }
-        if open_settings {
-            self.open_manage_window(ui);
         }
     }
 
@@ -860,7 +985,10 @@ impl OneBytestroneApp {
                     entry.name = name;
                     entry.slug = slug;
                     entry.icon = self.form.icon;
-                    let _ = slug_changed;
+                    let updated = entry.clone();
+                    if slug_changed {
+                        self.pool.load_home(&updated);
+                    }
                 }
                 self.config.save();
                 ui.close_window();
@@ -882,53 +1010,56 @@ impl OneBytestroneApp {
                     icon: self.form.icon,
                 };
                 self.config.apps.push(new_app);
-                self.config.save();
-                self.launch_app(ui, &id);
+                self.activate_app(&id);
                 ui.close_window();
             }
         }
     }
 
     fn manage_apps_ui(&mut self, ui: &mut Ui<'_>) {
-        ui.set_title("Settings & Apps");
+        ui.set_title("Apps & Microsoft Session");
 
         let mut edit_target: Option<AppEntry> = None;
         let mut delete_id: Option<String> = None;
         let mut open_add = false;
         let mut reset_defaults = false;
-        let mut chosen_browser: Option<BrowserChoice> = None;
+        let mut do_sign_out = false;
         let mut copy_url: Option<String> = None;
-        let mut open_app_target: Option<AppEntry> = None;
-        let current_browser = self.selected_browser().unwrap_or(BrowserChoice::Safari);
+        let mut open_browser_url: Option<String> = None;
 
         ui.scroll().fill().p(20).gap(16).children(|ui| {
-            // Browser integration section
+            // Microsoft Entra ID Session section
             ui.card().p(16).gap(10).children(|ui| {
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     ui.icon(IconName::ShieldCheck);
-                    ui.heading("Browser & Platform SSO");
+                    ui.heading("Microsoft Entra ID SSO");
                     ui.spacer();
-                    ui.badge(current_browser.label()).primary();
+                    ui.badge("Shared Session").primary();
                 });
-                ui.text("Choose which browser opens and focuses Bytestrone apps. Microsoft Edge and Safari preserve your Entra Platform SSO session across quits and restarts.")
+                ui.text("All Bytestrone apps share a single persistent Microsoft login session. Sign in once and switch freely between apps.")
                     .text_sm()
                     .muted();
 
-                ui.row().w_fill().gap(8).children(|ui| {
-                    for choice in BrowserChoice::ALL {
-                        let installed = choice.is_installed();
-                        let selected = current_browser == choice;
-                        let mut btn = ui.button(choice.label()).small().disabled(!installed);
-                        if selected {
-                            btn = btn.primary();
-                        } else {
-                            btn = btn.outline();
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    if !self.confirm_sign_out {
+                        if ui
+                            .button("Sign Out All Apps")
+                            .icon(IconName::LogOut)
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            self.confirm_sign_out = true;
                         }
-                        if !installed {
-                            btn = btn.tooltip("Not installed in Applications");
+                    } else {
+                        ui.text("Clear Microsoft SSO cookies across all apps?").text_sm();
+                        ui.spacer();
+                        if ui.button("Cancel").ghost().small().clicked() {
+                            self.confirm_sign_out = false;
                         }
-                        if btn.clicked() && installed {
-                            chosen_browser = Some(choice);
+                        if ui.button("Confirm Sign Out").danger().small().clicked() {
+                            do_sign_out = true;
+                            self.confirm_sign_out = false;
                         }
                     }
                 });
@@ -1006,10 +1137,10 @@ impl OneBytestroneApp {
                                     .icon_only()
                                     .ghost()
                                     .small()
-                                    .tooltip("Open in selected browser")
+                                    .tooltip("Open in default browser")
                                     .clicked()
                                 {
-                                    open_app_target = Some(app.clone());
+                                    open_browser_url = Some(app.url());
                                 }
                                 if ui
                                     .button("Edit")
@@ -1052,15 +1183,12 @@ impl OneBytestroneApp {
         if ui.key_pressed(Key::Escape) {
             ui.close_window();
         }
-        if let Some(choice) = chosen_browser {
-            self.select_browser(ui, choice);
-        }
         if let Some(url) = copy_url {
             ui.copy_text(&url);
             ui.toast("Copied URL").description(url).success();
         }
-        if let Some(app) = open_app_target {
-            self.launch_app(ui, &app.id);
+        if let Some(url) = open_browser_url {
+            let _ = open::that_detached(&url);
         }
         if open_add {
             self.open_add_app_window(ui, "");
@@ -1070,15 +1198,34 @@ impl OneBytestroneApp {
         }
         if let Some(id) = delete_id {
             self.config.apps.retain(|a| a.id != id);
+            self.pool.remove_app(&id);
             if self.config.active_app_id.as_deref() == Some(id.as_str()) {
                 self.config.active_app_id = self.config.apps.first().map(|a| a.id.clone());
             }
             self.config.save();
         }
         if reset_defaults {
+            for app in &self.config.apps {
+                self.pool.remove_app(&app.id);
+            }
             self.config.apps = default_apps();
             self.config.active_app_id = self.config.apps.first().map(|a| a.id.clone());
             self.config.save();
+        }
+        if do_sign_out {
+            self.auth_unlocked = false;
+            self.pending_compositor_refresh = None;
+            self.auth_status_label =
+                "Sign in with Microsoft (choose 'Yes' on 'Stay signed in?')".to_owned();
+            self.show_quick_switcher = false;
+            self.config.has_signed_in = false;
+            self.config.active_app_id = self.config.apps.first().map(|a| a.id.clone());
+            self.config.save();
+            let active = self.active_app().cloned();
+            self.pool.sign_out_all(active.as_ref());
+            ui.toast("Signed out")
+                .description("Cleared shared Microsoft Entra ID session.");
+            ui.close_window();
         }
     }
 }
@@ -1101,6 +1248,10 @@ impl App for OneBytestroneApp {
             set_macos_dock_icon(crate::DOCK_ICON_PNG);
         }
         if app.windows().is_empty() {
+            if self.auth_unlocked {
+                self.pool.persist_session_cookies(true);
+            }
+            self.pool.flush_cookies();
             app.quit();
         }
     }
