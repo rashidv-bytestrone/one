@@ -161,10 +161,12 @@ impl OneBytestroneApp {
         for event in self.pool.drain_events() {
             match event {
                 WebEvent::PageStarted { app_id, url } => {
+                    crate::webview::log_page_event("start", &app_id, &url);
                     self.loading_ids.insert(app_id.clone());
                     self.current_urls.insert(app_id, url);
                 }
                 WebEvent::PageFinished { app_id, url } => {
+                    crate::webview::log_page_event("finish", &app_id, &url);
                     let is_active = self.config.active_app_id.as_deref() == Some(app_id.as_str());
                     self.loading_ids.remove(&app_id);
                     self.current_urls.insert(app_id.clone(), url);
@@ -229,6 +231,9 @@ impl OneBytestroneApp {
                         if let Ok(num) = s["switch_".len()..].parse::<usize>() {
                             self.activate_by_index(num);
                         }
+                    }
+                    s if s.starts_with("diag:") => {
+                        crate::webview::log_auth_diag(s);
                     }
                     _ => {}
                 },
@@ -1240,6 +1245,9 @@ impl App for OneBytestroneApp {
             set_macos_dock_icon(crate::DOCK_ICON_PNG);
         }
         if app.windows().is_empty() {
+            if self.auth_unlocked {
+                self.pool.persist_session_cookies();
+            }
             self.pool.flush_cookies();
             app.quit();
         }

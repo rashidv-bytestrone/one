@@ -1,12 +1,16 @@
 use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use cpui::{Rect, Ui, Waker};
 use url::Url;
+use wry::cookie::{Expiration, time};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, Rect as WryRect, WebContext, WebView, WebViewBuilder};
 
-use crate::config::{AppEntry, webview_data_dir};
+use crate::config::{AppEntry, project_dirs, webview_data_dir};
 
 const BRIDGE_JS: &str = r#"
 (function() {
@@ -139,9 +143,19 @@ const BRIDGE_JS: &str = r#"
     return false;
   }
 
+  var lastDiag = '';
+  function reportDiag(msg) {
+    if (lastDiag === msg) return;
+    lastDiag = msg;
+    try {
+      window.ipc.postMessage('diag:' + msg);
+    } catch (_) {}
+  }
+
   function checkAuthAndAutoSso() {
     var host = (location.hostname || '').toLowerCase();
     var pathLower = (location.pathname || '').toLowerCase();
+    var hasSafariUa = (navigator.userAgent || '').indexOf('Safari/') !== -1;
 
     if (host === 'login.microsoftonline.com' || host.endsWith('.microsoftonline.com') || host === 'login.live.com') {
       window.__oneAuthDone = false;
@@ -151,8 +165,12 @@ const BRIDGE_JS: &str = r#"
       var otp = document.querySelector('#idTxtBx_SAOTCC_OTC, input[name="otc"], #idRichContext_DisplaySign');
       var userInput = document.querySelector('input[name="loginfmt"]');
       var err = document.querySelector('#usernameError, #passwordError, .alert-error');
+      var pwVis = isVisible(pw);
+      var otpVis = isVisible(otp);
+      var usrVis = isVisible(userInput);
+      var errVis = isVisible(err);
 
-      if (!isVisible(pw) && !isVisible(otp) && !isVisible(userInput) && !isVisible(err)) {
+      if (!pwVis && !otpVis && !usrVis && !errVis) {
         // Always opt into persistent Entra session ("Stay signed in?") after user authenticates,
         // including on initial login, so ESTSAUTHPERSISTENT survives quitting OneApp.
         var bodyTextLower = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
@@ -175,6 +193,7 @@ const BRIDGE_JS: &str = r#"
           isVisible(yesBtn) &&
           (yesLabel === 'yes' || isVisible(kmsiMarker));
         if (onKmsi) {
+          reportDiag('ms path=' + pathLower + ' kmsi=1 safariUA=' + (hasSafariUa ? 1 : 0));
           var dontShow = document.querySelector('#KmsiCheckboxField, input[name="DontShowAgain"]');
           if (dontShow && !dontShow.checked) {
             if (isVisible(dontShow)) {
@@ -210,26 +229,27 @@ const BRIDGE_JS: &str = r#"
         }
 
         // Once initial sign-in is complete, auto-select a single signed-in account tile if shown.
-        if (window.__oneAutoSelectAccount) {
-          var tiles = document.querySelectorAll('#tilesHolder [data-test-id], [role="button"][data-test-id]');
-          var byEmail = {};
-          var emails = [];
-          for (var i = 0; i < tiles.length; i++) {
-            var el = tiles[i];
-            var id = (el.getAttribute('data-test-id') || '').trim().toLowerCase();
-            if (!id || id.indexOf('@') === -1 || id.indexOf('other') !== -1 || !isVisible(el)) {
-              continue;
-            }
-            if (!byEmail[id]) {
-              byEmail[id] = el.closest('[role="button"], .tile, .table') || el;
-              emails.push(id);
-            }
+        var tiles = document.querySelectorAll('#tilesHolder [data-test-id], [role="button"][data-test-id]');
+        var byEmail = {};
+        var emails = [];
+        for (var i = 0; i < tiles.length; i++) {
+          var el = tiles[i];
+          var id = (el.getAttribute('data-test-id') || '').trim().toLowerCase();
+          if (!id || id.indexOf('@') === -1 || id.indexOf('other') !== -1 || !isVisible(el)) {
+            continue;
           }
-          if (emails.length === 1 && !recentlyTried('__one_auto_tile', 8000)) {
-            markTried('__one_auto_tile');
-            byEmail[emails[0]].click();
+          if (!byEmail[id]) {
+            byEmail[id] = el.closest('[role="button"], .tile, .table') || el;
+            emails.push(id);
           }
         }
+        reportDiag('ms path=' + pathLower + ' tiles=' + emails.length + ' auto=' + (window.__oneAutoSelectAccount ? 1 : 0) + ' safariUA=' + (hasSafariUa ? 1 : 0));
+        if (window.__oneAutoSelectAccount && emails.length === 1 && !recentlyTried('__one_auto_tile', 8000)) {
+          markTried('__one_auto_tile');
+          byEmail[emails[0]].click();
+        }
+      } else {
+        reportDiag('ms path=' + pathLower + ' pw=' + (pwVis ? 1 : 0) + ' otp=' + (otpVis ? 1 : 0) + ' usr=' + (usrVis ? 1 : 0) + ' err=' + (errVis ? 1 : 0) + ' safariUA=' + (hasSafariUa ? 1 : 0));
       }
       return;
     }
@@ -240,6 +260,7 @@ const BRIDGE_JS: &str = r#"
 
       if (trigger) {
         window.__oneAuthDone = false;
+        reportDiag('app host=' + host + ' path=' + pathLower + ' trigger=1');
         reportAuth('app_login');
         var originKey = '__one_auto_sso:' + location.origin;
         if (!recentlyTried(originKey, 8000)) {
@@ -254,6 +275,7 @@ const BRIDGE_JS: &str = r#"
 
       if (onAuthPath) {
         window.__oneAuthDone = false;
+        reportDiag('app host=' + host + ' path=' + pathLower + ' onAuthPath=1');
         scheduleCheck(300);
         return;
       }
@@ -264,6 +286,7 @@ const BRIDGE_JS: &str = r#"
       }
 
       window.__oneAuthDone = true;
+      reportDiag('app host=' + host + ' path=' + pathLower + ' authDone=1');
       reportAuth('authenticated');
     }
   }
@@ -337,10 +360,16 @@ pub struct WebViewPool {
     events_tx: Sender<WebEvent>,
     events_rx: Receiver<WebEvent>,
     auto_select_account: bool,
+    persisted_on_quit: bool,
 }
 
 impl WebViewPool {
     pub fn new(auto_select_account: bool) -> Self {
+        rotate_auth_log_if_large();
+        log_auth_diag(&format!(
+            "startup auto_select={auto_select_account} ua={}",
+            platform_user_agent().unwrap_or_else(|| "default".to_owned())
+        ));
         let data_dir = webview_data_dir();
         let _ = std::fs::create_dir_all(&data_dir);
         let context = WebContext::new(Some(data_dir));
@@ -353,11 +382,13 @@ impl WebViewPool {
             events_tx,
             events_rx,
             auto_select_account,
+            persisted_on_quit: false,
         }
     }
 
     pub fn set_auto_select_account(&mut self, enabled: bool) {
         self.auto_select_account = enabled;
+        self.persisted_on_quit = false;
         let script = format!("window.__oneAutoSelectAccount = {enabled};");
         for view in self.views.values() {
             let _ = view.evaluate_script(&script);
@@ -575,6 +606,50 @@ impl WebViewPool {
         }
     }
 
+    /// Upgrades session-only Bytestrone/Keycloak app cookies (such as JSESSIONID and
+    /// KEYCLOAK_IDENTITY) to 7-day persistent cookies inside WKWebsiteDataStore so users
+    /// remain logged in across app restarts without re-entering their Entra password.
+    pub fn persist_session_cookies(&mut self) {
+        if self.persisted_on_quit || !self.auto_select_account {
+            return;
+        }
+        let Some(any_view) = self.views.values().next() else {
+            return;
+        };
+        let Ok(cookies) = any_view.cookies() else {
+            log_auth_diag("persist_cookies: failed to read cookies");
+            return;
+        };
+        let expires_at = Expiration::DateTime(time::OffsetDateTime::now_utc() + time::Duration::days(7));
+        let mut upgraded = Vec::new();
+        let mut summary = Vec::new();
+        for c in &cookies {
+            let domain = c.domain().unwrap_or("");
+            let persist_state = if c.expires_datetime().is_some() || c.max_age().is_some() {
+                "P"
+            } else {
+                "S"
+            };
+            if domain.contains("bytestrone.com") || domain.contains("microsoftonline.com") {
+                summary.push(format!("{domain}:{}({persist_state})", c.name()));
+            }
+            if is_persistable_app_session_cookie(c) {
+                let mut updated = c.clone();
+                updated.set_expires(expires_at);
+                if any_view.set_cookie(&updated).is_ok() {
+                    upgraded.push(format!("{domain}:{}", c.name()));
+                }
+            }
+        }
+        self.persisted_on_quit = true;
+        log_auth_diag(&format!(
+            "persist_cookies total={} upgraded=[{}] summary=[{}]",
+            cookies.len(),
+            upgraded.join(","),
+            summary.join(",")
+        ));
+    }
+
     /// Forces an IPC round-trip with the WebKit cookie store so newly issued
     /// persistent SSO cookies (like ESTSAUTHPERSISTENT) commit before shutdown.
     pub fn flush_cookies(&self) {
@@ -586,6 +661,7 @@ impl WebViewPool {
 
 impl Drop for WebViewPool {
     fn drop(&mut self) {
+        self.persist_session_cookies();
         self.flush_cookies();
     }
 }
@@ -719,6 +795,91 @@ fn platform_user_agent() -> Option<String> {
     None
 }
 
+fn is_persistable_app_session_cookie(c: &wry::cookie::Cookie<'_>) -> bool {
+    if c.expires_datetime().is_some() || c.max_age().is_some() {
+        return false;
+    }
+    let Some(domain) = c.domain() else {
+        return false;
+    };
+    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+    if domain != "bytestrone.com" && !domain.ends_with(".bytestrone.com") {
+        return false;
+    }
+    !matches!(
+        c.name(),
+        "AUTH_SESSION_ID"
+            | "AUTH_SESSION_ID_LEGACY"
+            | "KC_RESTART"
+            | "KC_AUTH_SESSION_HASH"
+            | "OAuth_Token_Request_State"
+    )
+}
+
+fn auth_log_path() -> PathBuf {
+    if let Some(dirs) = project_dirs() {
+        dirs.config_dir().join("auth.log")
+    } else {
+        PathBuf::from("onebytestrone-auth.log")
+    }
+}
+
+fn rotate_auth_log_if_large() {
+    let path = auth_log_path();
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() > 64 * 1024
+    {
+        let _ = fs::remove_file(&path);
+    }
+}
+
+pub fn log_auth_diag(msg: &str) {
+    let path = auth_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
+}
+
+pub fn log_page_event(kind: &str, app_id: &str, raw_url: &str) {
+    let safe_url = sanitize_url_for_log(raw_url);
+    log_auth_diag(&format!("page_{kind} app={app_id} {safe_url}"));
+}
+
+fn sanitize_url_for_log(raw: &str) -> String {
+    let Ok(parsed) = Url::parse(raw) else {
+        return "url=<invalid>".to_owned();
+    };
+    let host = parsed.host_str().unwrap_or("");
+    let path = parsed.path();
+    let mut keys = Vec::new();
+    let mut extras = Vec::new();
+    for (k, v) in parsed.query_pairs() {
+        keys.push(k.to_string());
+        if matches!(
+            k.as_ref(),
+            "prompt" | "error" | "error_description" | "suberror" | "sso_reload"
+        ) {
+            let trimmed: String = v.chars().take(60).collect();
+            extras.push(format!("{k}={trimmed}"));
+        }
+    }
+    format!(
+        "url={}://{}{} q=[{}] meta=[{}]",
+        parsed.scheme(),
+        host,
+        path,
+        keys.join(","),
+        extras.join(" ")
+    )
+}
+
 fn is_shared_sso_or_org_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
@@ -740,7 +901,9 @@ fn is_shared_sso_or_org_url(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::platform_user_agent;
+    use wry::cookie::{Cookie, Expiration, time};
+
+    use super::{is_persistable_app_session_cookie, platform_user_agent, sanitize_url_for_log};
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -748,5 +911,50 @@ mod tests {
         let ua = platform_user_agent().expect("Safari UA should be built on macOS");
         assert!(ua.contains("Version/"));
         assert!(ua.ends_with("Safari/605.1.15"));
+    }
+
+    #[test]
+    fn persists_only_bytestrone_app_session_cookies() {
+        let jsession = Cookie::build(("JSESSIONID", "x"))
+            .domain("api.bytestrone.com")
+            .path("/")
+            .http_only(true)
+            .build();
+        assert!(is_persistable_app_session_cookie(&jsession));
+
+        let kc_id = Cookie::build(("KEYCLOAK_IDENTITY", "x"))
+            .domain("auth.bytestrone.com")
+            .path("/realms/timesheet-realm/")
+            .build();
+        assert!(is_persistable_app_session_cookie(&kc_id));
+
+        let handshake = Cookie::build(("AUTH_SESSION_ID", "x"))
+            .domain("auth.bytestrone.com")
+            .build();
+        assert!(!is_persistable_app_session_cookie(&handshake));
+
+        let ms_session = Cookie::build(("ESTSAUTH", "x"))
+            .domain(".login.microsoftonline.com")
+            .build();
+        assert!(!is_persistable_app_session_cookie(&ms_session));
+
+        let already_persistent = Cookie::build(("refresh_token", "x"))
+            .domain("internal.bytestrone.com")
+            .expires(Expiration::DateTime(
+                time::OffsetDateTime::now_utc() + time::Duration::days(1),
+            ))
+            .build();
+        assert!(!is_persistable_app_session_cookie(&already_persistent));
+    }
+
+    #[test]
+    fn sanitize_url_strips_sensitive_query_values() {
+        let s = sanitize_url_for_log(
+            "https://login.microsoftonline.com/tenant/oauth2/authorize?code=SECRET123&prompt=select_account&state=XYZ",
+        );
+        assert!(s.contains("https://login.microsoftonline.com/tenant/oauth2/authorize"));
+        assert!(s.contains("prompt=select_account"));
+        assert!(!s.contains("SECRET123"));
+        assert!(!s.contains("XYZ"));
     }
 }
