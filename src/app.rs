@@ -52,6 +52,14 @@ impl AppFormState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsTab {
+    #[default]
+    Apps,
+    Buddy,
+    General,
+}
+
 pub struct OneBytestroneApp {
     config: AppConfig,
     pool: WebViewPool,
@@ -68,10 +76,12 @@ pub struct OneBytestroneApp {
     webview_error: Option<String>,
     appearance_applied: bool,
     confirm_sign_out: bool,
+    settings_tab: SettingsTab,
     top_bar_hint: Option<&'static str>,
     pending_compositor_refresh: Option<String>,
     tray: Option<Tray>,
     tray_initialized: bool,
+    login_agent_synced: bool,
     main_window_options: Options,
     main_window_opened: bool,
     buddy_overlay: BuddyOverlay,
@@ -84,7 +94,11 @@ pub struct OneBytestroneApp {
 }
 
 impl OneBytestroneApp {
-    pub fn new(logo: Option<Bitmap>, main_window_options: Options) -> Self {
+    pub fn new(
+        logo: Option<Bitmap>,
+        main_window_options: Options,
+        start_in_background: bool,
+    ) -> Self {
         let config = AppConfig::load();
         let auto_select = config.has_signed_in;
         let auth_unlocked = config.has_signed_in;
@@ -117,12 +131,14 @@ impl OneBytestroneApp {
             webview_error: None,
             appearance_applied: false,
             confirm_sign_out: false,
+            settings_tab: SettingsTab::Apps,
             top_bar_hint: None,
             pending_compositor_refresh: None,
             tray: None,
             tray_initialized: false,
+            login_agent_synced: false,
             main_window_options,
-            main_window_opened: false,
+            main_window_opened: start_in_background,
             buddy_overlay,
             buddy_action_rx,
             buddy_settings,
@@ -1116,186 +1132,240 @@ impl OneBytestroneApp {
         let mut copy_url: Option<String> = None;
         let mut open_browser_url: Option<String> = None;
 
-        ui.scroll().fill().p(20).gap(16).children(|ui| {
-            // Microsoft Entra ID Session section
-            ui.card().p(16).gap(10).children(|ui| {
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ui.icon(IconName::ShieldCheck);
-                    ui.heading("Microsoft Entra ID SSO");
-                    ui.spacer();
-                    ui.badge("Shared Session").primary();
-                });
-                ui.text("All Bytestrone apps share a single persistent Microsoft login session. Sign in once and switch freely between apps.")
-                    .text_sm()
-                    .muted();
-
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    if !self.confirm_sign_out {
-                        if ui
-                            .button("Sign Out All Apps")
-                            .icon(IconName::LogOut)
-                            .outline()
-                            .small()
-                            .clicked()
-                        {
-                            self.confirm_sign_out = true;
-                        }
-                    } else {
-                        ui.text("Clear Microsoft SSO cookies across all apps?").text_sm();
-                        ui.spacer();
-                        if ui.button("Cancel").ghost().small().clicked() {
-                            self.confirm_sign_out = false;
-                        }
-                        if ui.button("Confirm Sign Out").danger().small().clicked() {
-                            do_sign_out = true;
-                            self.confirm_sign_out = false;
+        ui.column().fill().children(|ui| {
+            // Segmented Settings Tab Bar
+            ui.row()
+                .w_fill()
+                .px(20)
+                .pt(16)
+                .pb(10)
+                .gap(8)
+                .items_center()
+                .children(|ui| {
+                    for (tab, label, icon) in [
+                        (SettingsTab::Apps, "Apps", IconName::Globe),
+                        (SettingsTab::Buddy, "Reminder Buddy", IconName::Clock),
+                        (SettingsTab::General, "General", IconName::Settings),
+                    ] {
+                        let active = self.settings_tab == tab;
+                        let btn = ui.button(label).icon(icon).small();
+                        let clicked = if active {
+                            btn.primary().clicked()
+                        } else {
+                            btn.outline().clicked()
+                        };
+                        if clicked {
+                            self.settings_tab = tab;
                         }
                     }
-                });
-            });
-
-            // Appearance section
-            ui.card().p(16).gap(10).children(|ui| {
-                ui.row().w_fill().items_center().children(|ui| {
-                    ui.heading("Appearance");
                     ui.spacer();
-                    if ui.select(&mut self.config.theme, ThemeMode::OPTIONS).changed() {
-                        self.config.save();
-                        ui.set_appearance(self.config.theme.to_appearance());
-                    }
-                });
-            });
-
-            // Reminder buddy section
-            let buddy_effects = self.buddy_settings.settings_ui(
-                ui,
-                &buddy::buddy_packs_dir(),
-                &buddy::buddy_heads_dir(),
-                &buddy::buddy_config_path(),
-            );
-            if let Some(schedule_cfg) = buddy_effects.schedule_changed
-                && let Some(scheduler) = &self.scheduler
-            {
-                scheduler.update_config(schedule_cfg);
-            }
-            if let Some(composed) = buddy_effects.avatar_changed {
-                self.buddy_overlay.set_composed(composed);
-            }
-            if let Some(prompt) = buddy_effects.prompt_changed {
-                self.buddy_overlay.set_prompt(prompt);
-            }
-            if buddy_effects.open_crop_window {
-                let crop_opts = Options::new("Crop Head Photo")
-                    .size(380, 440)
-                    .resizable(false)
-                    .centered()
-                    .parent(Self::manage_window());
-                ui.open_window(Self::crop_window(), crop_opts);
-            }
-            if buddy_effects.preview_now {
-                self.pending_buddy_preview_now = true;
-                ui.waker().wake();
-            }
-
-            // Apps management section
-            ui.card().p(16).gap(12).children(|ui| {
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ui.heading("Configured Apps");
-                    ui.spacer();
-                    if ui
-                        .button("Reset Defaults")
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        reset_defaults = true;
-                    }
-                    if ui
-                        .button("Add App")
-                        .icon(IconName::Plus)
-                        .primary()
-                        .small()
-                        .clicked()
-                    {
-                        open_add = true;
+                    if ui.button("Done").ghost().small().clicked() {
+                        ui.close_window();
                     }
                 });
 
-                let count = self.config.apps.len();
-                let moved = ui
-                    .reorderable(&mut self.config.apps, |a| a.id.clone())
-                    .gap(8)
-                    .w_fill()
-                    .show(|ui, app, _| {
-                        ui.row()
-                            .w_fill()
-                            .p(10)
-                            .gap(10)
-                            .items_center()
-                            .bordered()
-                            .rounded_md()
-                            .children(|ui| {
-                                ui.icon(app.icon.icon_name());
-                                ui.column().gap(2).w_fill().children(|ui| {
-                                    ui.text(&app.name).font_bold();
-                                    ui.text(app.url()).text_sm().muted().truncate();
-                                });
-                                if ui
-                                    .button("Copy URL")
-                                    .icon(IconName::Copy)
-                                    .icon_only()
-                                    .ghost()
-                                    .small()
-                                    .tooltip("Copy URL")
-                                    .clicked()
-                                {
-                                    copy_url = Some(app.url());
-                                }
-                                if ui
-                                    .button("Open in Browser")
-                                    .icon(IconName::ExternalLink)
-                                    .icon_only()
-                                    .ghost()
-                                    .small()
-                                    .tooltip("Open in default browser")
-                                    .clicked()
-                                {
-                                    open_browser_url = Some(app.url());
-                                }
-                                if ui
-                                    .button("Edit")
-                                    .icon(IconName::Edit)
-                                    .icon_only()
-                                    .ghost()
-                                    .small()
-                                    .tooltip("Edit app")
-                                    .clicked()
-                                {
-                                    edit_target = Some(app.clone());
-                                }
-                                if ui
-                                    .button("Remove")
-                                    .icon(IconName::Trash)
-                                    .icon_only()
-                                    .ghost()
-                                    .small()
-                                    .disabled(count <= 1)
-                                    .tooltip("Remove app")
-                                    .clicked()
-                                {
-                                    delete_id = Some(app.id.clone());
+            ui.scroll().fill().px(20).pb(20).pt(6).gap(16).children(|ui| {
+                match self.settings_tab {
+                    SettingsTab::General => {
+                        // Microsoft Entra ID Session section
+                        ui.card().p(16).gap(10).children(|ui| {
+                            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                ui.icon(IconName::ShieldCheck);
+                                ui.heading("Microsoft Entra ID SSO");
+                                ui.spacer();
+                                ui.badge("Shared Session").primary();
+                            });
+                            ui.text("All Bytestrone apps share a single persistent Microsoft login session. Sign in once and switch freely between apps.")
+                                .text_sm()
+                                .muted();
+
+                            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                if !self.confirm_sign_out {
+                                    if ui
+                                        .button("Sign Out All Apps")
+                                        .icon(IconName::LogOut)
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        self.confirm_sign_out = true;
+                                    }
+                                } else {
+                                    ui.text("Clear Microsoft SSO cookies across all apps?").text_sm();
+                                    ui.spacer();
+                                    if ui.button("Cancel").ghost().small().clicked() {
+                                        self.confirm_sign_out = false;
+                                    }
+                                    if ui.button("Confirm Sign Out").danger().small().clicked() {
+                                        do_sign_out = true;
+                                        self.confirm_sign_out = false;
+                                    }
                                 }
                             });
-                    });
+                        });
 
-                if moved.is_some() {
-                    self.config.save();
-                }
-            });
+                        // Appearance section
+                        ui.card().p(16).gap(10).children(|ui| {
+                            ui.row().w_fill().items_center().children(|ui| {
+                                ui.heading("Appearance");
+                                ui.spacer();
+                                if ui.select(&mut self.config.theme, ThemeMode::OPTIONS).changed() {
+                                    self.config.save();
+                                    ui.set_appearance(self.config.theme.to_appearance());
+                                }
+                            });
+                        });
 
-            ui.row().w_fill().justify_end().children(|ui| {
-                if ui.button("Done").primary().clicked() {
-                    ui.close_window();
+                        // Startup & Background section
+                        ui.card().p(16).gap(10).children(|ui| {
+                            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                ui.heading("Startup & Background");
+                                ui.spacer();
+                                ui.badge("Menu Bar Active").primary();
+                            });
+                            if ui
+                                .checkbox(
+                                    &mut self.config.launch_at_login,
+                                    "Start OneApp in background when Mac starts",
+                                )
+                                .changed()
+                            {
+                                self.config.save();
+                                sync_macos_login_agent(self.config.launch_at_login);
+                            }
+                            ui.text("Closing the main window keeps OneApp running in the top menu bar so Reminder Buddy stays active.")
+                                .text_sm()
+                                .muted();
+                        });
+                    }
+                    SettingsTab::Buddy => {
+                        let buddy_effects = self.buddy_settings.settings_ui(
+                            ui,
+                            &buddy::buddy_packs_dir(),
+                            &buddy::buddy_heads_dir(),
+                            &buddy::buddy_config_path(),
+                        );
+                        if let Some(schedule_cfg) = buddy_effects.schedule_changed
+                            && let Some(scheduler) = &self.scheduler
+                        {
+                            scheduler.update_config(schedule_cfg);
+                        }
+                        if let Some(composed) = buddy_effects.avatar_changed {
+                            self.buddy_overlay.set_composed(composed);
+                        }
+                        if let Some(prompt) = buddy_effects.prompt_changed {
+                            self.buddy_overlay.set_prompt(prompt);
+                        }
+                        if buddy_effects.open_crop_window {
+                            let crop_opts = Options::new("Crop Head Photo")
+                                .size(380, 440)
+                                .resizable(false)
+                                .centered()
+                                .parent(Self::manage_window());
+                            ui.open_window(Self::crop_window(), crop_opts);
+                        }
+                        if buddy_effects.preview_now {
+                            self.pending_buddy_preview_now = true;
+                            ui.waker().wake();
+                        }
+                    }
+                    SettingsTab::Apps => {
+                        // Apps management section
+                        ui.card().p(16).gap(12).children(|ui| {
+                            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                ui.heading("Configured Apps");
+                                ui.spacer();
+                                if ui
+                                    .button("Reset Defaults")
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    reset_defaults = true;
+                                }
+                                if ui
+                                    .button("Add App")
+                                    .icon(IconName::Plus)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    open_add = true;
+                                }
+                            });
+
+                            let count = self.config.apps.len();
+                            let moved = ui
+                                .reorderable(&mut self.config.apps, |a| a.id.clone())
+                                .gap(8)
+                                .w_fill()
+                                .show(|ui, app, _| {
+                                    ui.row()
+                                        .w_fill()
+                                        .p(10)
+                                        .gap(10)
+                                        .items_center()
+                                        .bordered()
+                                        .rounded_md()
+                                        .children(|ui| {
+                                            ui.icon(app.icon.icon_name());
+                                            ui.column().gap(2).w_fill().children(|ui| {
+                                                ui.text(&app.name).font_bold();
+                                                ui.text(app.url()).text_sm().muted().truncate();
+                                            });
+                                            if ui
+                                                .button("Copy URL")
+                                                .icon(IconName::Copy)
+                                                .icon_only()
+                                                .ghost()
+                                                .small()
+                                                .tooltip("Copy URL")
+                                                .clicked()
+                                            {
+                                                copy_url = Some(app.url());
+                                            }
+                                            if ui
+                                                .button("Open in Browser")
+                                                .icon(IconName::ExternalLink)
+                                                .icon_only()
+                                                .ghost()
+                                                .small()
+                                                .tooltip("Open in default browser")
+                                                .clicked()
+                                            {
+                                                open_browser_url = Some(app.url());
+                                            }
+                                            if ui
+                                                .button("Edit")
+                                                .icon(IconName::Edit)
+                                                .icon_only()
+                                                .ghost()
+                                                .small()
+                                                .tooltip("Edit app")
+                                                .clicked()
+                                            {
+                                                edit_target = Some(app.clone());
+                                            }
+                                            if ui
+                                                .button("Remove")
+                                                .icon(IconName::Trash)
+                                                .icon_only()
+                                                .ghost()
+                                                .small()
+                                                .disabled(count <= 1)
+                                                .tooltip("Remove app")
+                                                .clicked()
+                                            {
+                                                delete_id = Some(app.id.clone());
+                                            }
+                                        });
+                                });
+
+                            if moved.is_some() {
+                                self.config.save();
+                            }
+                        });
+                    }
                 }
             });
         });
@@ -1396,18 +1466,27 @@ impl App for OneBytestroneApp {
         if !self.tray_initialized {
             self.tray_initialized = true;
             let icon = buddy::tray_template_icon();
-            if let Ok(tray) = Tray::new("com.bytestrone.oneapp", &icon) {
-                tray.wake_with(app.waker());
-                tray.set_tooltip("OneApp");
-                tray.set_menu(
-                    &TrayMenu::new()
-                        .item(TrayItem::new("open", "Open OneApp"))
-                        .item(TrayItem::new("test_buddy", "Test buddy now"))
-                        .separator()
-                        .item(TrayItem::new("quit", "Quit")),
-                );
-                self.tray = Some(tray);
+            match Tray::new("com.bytestrone.oneapp", &icon) {
+                Ok(tray) => {
+                    tray.wake_with(app.waker());
+                    tray.set_tooltip("OneApp");
+                    tray.set_menu(
+                        &TrayMenu::new()
+                            .item(TrayItem::new("open", "Open OneApp"))
+                            .item(TrayItem::new("test_buddy", "Test buddy now"))
+                            .separator()
+                            .item(TrayItem::new("quit", "Quit")),
+                    );
+                    self.tray = Some(tray);
+                }
+                Err(err) => {
+                    eprintln!("OneApp: failed to create menu bar tray icon: {err}");
+                }
             }
+        }
+        if !self.login_agent_synced {
+            self.login_agent_synced = true;
+            sync_macos_login_agent(self.config.launch_at_login);
         }
         if self.scheduler.is_none() {
             self.scheduler = Some(BuddyScheduler::start(
@@ -1480,6 +1559,60 @@ fn set_macos_dock_icon(png_bytes: &[u8]) {
 
 #[cfg(not(target_os = "macos"))]
 fn set_macos_dock_icon(_png_bytes: &[u8]) {}
+
+#[cfg(target_os = "macos")]
+fn sync_macos_login_agent(enabled: bool) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(exe_str) = exe.to_str() else {
+        return;
+    };
+    // Only register LaunchAgent when running from an installed .app bundle (skip cargo test / dev binaries).
+    if !exe_str.contains(".app/Contents/MacOS/") {
+        return;
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let launch_agents = std::path::PathBuf::from(home).join("Library/LaunchAgents");
+    let plist_path = launch_agents.join("com.bytestrone.oneapp.plist");
+
+    if !enabled {
+        let _ = std::fs::remove_file(&plist_path);
+        return;
+    }
+
+    if std::fs::create_dir_all(&launch_agents).is_err() {
+        return;
+    }
+    let escaped_exe = exe_str
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.bytestrone.oneapp</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{escaped_exe}</string>
+        <string>--background</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+"#
+    );
+    let _ = std::fs::write(&plist_path, plist);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_macos_login_agent(_enabled: bool) {}
 
 #[cfg(target_os = "macos")]
 fn apply_macos_unified_toolbar(ui: &Ui<'_>) -> bool {
@@ -1593,7 +1726,7 @@ mod tests {
         let apps = default_apps();
         assert_eq!(find_timesheet_app_id(&apps).as_deref(), Some("timesheet"));
 
-        let mut app = OneBytestroneApp::new(None, Options::new("OneApp"));
+        let mut app = OneBytestroneApp::new(None, Options::new("OneApp"), false);
         app.config.apps = apps;
         app.config.active_app_id = Some("care".to_owned());
 

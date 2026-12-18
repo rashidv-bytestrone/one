@@ -147,6 +147,10 @@ impl AppEntry {
 
 const PREBUILT_VERSION: u32 = 2;
 
+fn default_launch_at_login() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub apps: Vec<AppEntry>,
@@ -157,6 +161,8 @@ pub struct AppConfig {
     pub prebuilt_version: u32,
     #[serde(default)]
     pub has_signed_in: bool,
+    #[serde(default = "default_launch_at_login")]
+    pub launch_at_login: bool,
 }
 
 impl Default for AppConfig {
@@ -169,6 +175,7 @@ impl Default for AppConfig {
             theme: ThemeMode::System,
             prebuilt_version: PREBUILT_VERSION,
             has_signed_in: false,
+            launch_at_login: true,
         }
     }
 }

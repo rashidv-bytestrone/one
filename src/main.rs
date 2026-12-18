@@ -41,5 +41,9 @@ fn main() -> Result<(), cpui::Error> {
         }
         return Ok(());
     }
-    cpui::run_in_background(options.clone(), OneBytestroneApp::new(logo, options))
+    let start_in_background = std::env::args().any(|arg| arg == "--background");
+    cpui::run_in_background(
+        options.clone(),
+        OneBytestroneApp::new(logo, options, start_in_background),
+    )
 }
