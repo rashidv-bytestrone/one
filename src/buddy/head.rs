@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cpui::{Bitmap, ClipboardImage, FileDialog, FileDialogOutcome, Sizing, Ui};
 
 use crate::buddy::buddy_heads_dir;
-use crate::buddy::pack::inspect_png_dims;
+use crate::buddy::pack::{ANASWAR_PACK_ID, inspect_png_dims};
 
 pub const DEFAULT_HEAD_SIZE: u32 = 256;
 pub const MIN_HEAD_OUTPUT_SIZE: u32 = 16;
@@ -17,6 +17,7 @@ pub const MIN_ZOOM: f32 = 1.0;
 pub const MAX_ZOOM: f32 = 8.0;
 
 const DEFAULT_HEAD_PNG: &[u8] = include_bytes!("../../assets/buddy/default-head.png");
+const ANASWAR_HEAD_PNG: &[u8] = include_bytes!("../../assets/buddy/anaswar-head.png");
 
 /// Readable error for decoding, cropping, resizing, or saving a head image.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,7 +389,8 @@ pub fn remove_head_for_avatar(heads_dir: &Path, avatar_id: &str) -> Result<bool,
     Ok(true)
 }
 
-/// Loads the saved circular head PNG for `avatar_id` if present, or falls back to the built-in default head.
+/// Loads the saved circular head PNG for `avatar_id` if present, or falls back to the built-in
+/// avatar head (Anaswar for `casual-office`, default head otherwise).
 pub fn load_or_default_head(heads_dir: &Path, avatar_id: &str) -> Result<Bitmap, HeadError> {
     let safe_id = sanitize_avatar_id(avatar_id)?;
     let path = heads_dir.join(format!("{safe_id}.png"));
@@ -398,6 +400,10 @@ pub fn load_or_default_head(heads_dir: &Path, avatar_id: &str) -> Result<Bitmap,
         if let Ok(bitmap) = Bitmap::from_png(&bytes) {
             return Ok(bitmap);
         }
+    }
+    if safe_id == ANASWAR_PACK_ID {
+        return Bitmap::from_png(ANASWAR_HEAD_PNG)
+            .map_err(|e| HeadError(format!("cannot decode built-in Anaswar head: {e}")));
     }
     load_builtin_default_head()
 }

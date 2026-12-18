@@ -770,14 +770,14 @@ mod tests {
         write_sample_pack(&external_pack);
 
         let mut ctrl = BuddySettingsController::load(&cfg_path, &packs_dir, &heads_dir);
-        assert_eq!(ctrl.packs.len(), 1);
+        assert_eq!(ctrl.packs.len(), 2);
 
         // Import custom pack -> copies into packs_dir and selects it
         let composed = ctrl
             .import_pack(&external_pack, &packs_dir, &heads_dir, &cfg_path)
             .expect("import valid pack");
         assert_eq!(composed.pack_id, "robot-pack");
-        assert_eq!(ctrl.packs.len(), 2);
+        assert_eq!(ctrl.packs.len(), 3);
         assert!(packs_dir.join("robot-pack").join("manifest.json").is_file());
 
         // Save custom head for selected pack -> clears temporary full-res editor source from RAM

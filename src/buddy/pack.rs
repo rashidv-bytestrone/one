@@ -7,6 +7,7 @@ use cpui::Bitmap;
 use serde::Deserialize;
 
 pub const DEFAULT_PACK_ID: &str = "default";
+pub const ANASWAR_PACK_ID: &str = "casual-office";
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_NAME_CHARS: usize = 64;
@@ -154,6 +155,43 @@ const DEFAULT_FRAME_FILES: &[(&str, &[u8])] = &[
     ),
 ];
 
+const ANASWAR_MANIFEST_JSON: &[u8] =
+    include_bytes!("../../assets/buddy/anaswar-body/manifest.json");
+const ANASWAR_FRAME_FILES: &[(&str, &[u8])] = &[
+    (
+        "idle_0.png",
+        include_bytes!("../../assets/buddy/anaswar-body/idle_0.png"),
+    ),
+    (
+        "idle_1.png",
+        include_bytes!("../../assets/buddy/anaswar-body/idle_1.png"),
+    ),
+    (
+        "walk_0.png",
+        include_bytes!("../../assets/buddy/anaswar-body/walk_0.png"),
+    ),
+    (
+        "walk_1.png",
+        include_bytes!("../../assets/buddy/anaswar-body/walk_1.png"),
+    ),
+    (
+        "walk_2.png",
+        include_bytes!("../../assets/buddy/anaswar-body/walk_2.png"),
+    ),
+    (
+        "walk_3.png",
+        include_bytes!("../../assets/buddy/anaswar-body/walk_3.png"),
+    ),
+    (
+        "walk_4.png",
+        include_bytes!("../../assets/buddy/anaswar-body/walk_4.png"),
+    ),
+    (
+        "walk_5.png",
+        include_bytes!("../../assets/buddy/anaswar-body/walk_5.png"),
+    ),
+];
+
 /// Head placement anchor in body-frame pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -207,6 +245,11 @@ pub struct BodyPack {
 /// readable per-pack errors for any invalid custom packs.
 pub fn load_all_packs(packs_dir: &Path) -> PackScanResult {
     let mut result = scan_custom_packs(packs_dir);
+    if let Ok(anaswar_pack) = load_builtin_anaswar_pack()
+        && !result.packs.iter().any(|p| p.id == ANASWAR_PACK_ID)
+    {
+        result.packs.insert(0, anaswar_pack);
+    }
     if let Ok(default_pack) = load_builtin_default_pack() {
         result.packs.insert(0, default_pack);
     }
@@ -370,17 +413,21 @@ impl fmt::Display for PackError {
 
 impl std::error::Error for PackError {}
 
-/// Loads and validates the built-in default headless body pack embedded in the binary.
-pub fn load_builtin_default_pack() -> Result<BodyPack, PackError> {
-    let manifest: BodyManifest = serde_json::from_slice(DEFAULT_MANIFEST_JSON)
-        .map_err(|e| PackError::new(DEFAULT_PACK_ID, format!("invalid built-in manifest: {e}")))?;
+/// Loads and validates an embedded body pack from compile-time manifest and PNG bytes.
+fn load_embedded_pack(
+    pack_id: &str,
+    manifest_json: &[u8],
+    frame_files: &[(&str, &[u8])],
+) -> Result<BodyPack, PackError> {
+    let manifest: BodyManifest = serde_json::from_slice(manifest_json)
+        .map_err(|e| PackError::new(pack_id, format!("invalid built-in manifest: {e}")))?;
 
-    let mut embedded = HashMap::with_capacity(DEFAULT_FRAME_FILES.len());
-    for &(name, bytes) in DEFAULT_FRAME_FILES {
+    let mut embedded = HashMap::with_capacity(frame_files.len());
+    for &(name, bytes) in frame_files {
         embedded.insert(name, bytes);
     }
 
-    build_validated_pack(DEFAULT_PACK_ID, &manifest, |file| {
+    build_validated_pack(pack_id, &manifest, |file| {
         let bytes = embedded
             .get(file)
             .copied()
@@ -393,6 +440,16 @@ pub fn load_builtin_default_pack() -> Result<BodyPack, PackError> {
         }
         Bitmap::from_png(bytes).map_err(|e| format!("failed to decode \"{file}\": {e}"))
     })
+}
+
+/// Loads and validates the built-in default headless body pack embedded in the binary.
+pub fn load_builtin_default_pack() -> Result<BodyPack, PackError> {
+    load_embedded_pack(DEFAULT_PACK_ID, DEFAULT_MANIFEST_JSON, DEFAULT_FRAME_FILES)
+}
+
+/// Loads and validates the built-in Anaswar body pack embedded in the binary.
+pub fn load_builtin_anaswar_pack() -> Result<BodyPack, PackError> {
+    load_embedded_pack(ANASWAR_PACK_ID, ANASWAR_MANIFEST_JSON, ANASWAR_FRAME_FILES)
 }
 
 /// Loads and validates a user body pack from `<pack_dir>/manifest.json` and its PNG frames.
@@ -811,6 +868,13 @@ mod tests {
         assert_eq!(pack.idle.len(), 16);
         assert_eq!(pack.walk.len(), 16);
         assert!((pack.fps - 16.0).abs() < f32::EPSILON);
+
+        let anaswar = load_builtin_anaswar_pack().expect("built-in Anaswar pack must validate");
+        assert_eq!(anaswar.id, ANASWAR_PACK_ID);
+        assert_eq!(anaswar.name, "Anaswar");
+        assert_eq!(anaswar.frame_size, (512, 512));
+        assert_eq!(anaswar.idle.len(), 2);
+        assert_eq!(anaswar.walk.len(), 6);
     }
 
     #[test]

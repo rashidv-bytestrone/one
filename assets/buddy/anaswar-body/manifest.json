@@ -1,0 +1,88 @@
+{
+  "name": "Anaswar",
+  "fps": 8,
+  "idle": [
+    {
+      "file": "idle_0.png",
+      "head": {
+        "x": 262.0,
+        "y": 148.0,
+        "size": 88.0,
+        "rotation": 0.0,
+        "bob": 0.0
+      }
+    },
+    {
+      "file": "idle_1.png",
+      "head": {
+        "x": 262.0,
+        "y": 148.0,
+        "size": 88.0,
+        "rotation": 0.0,
+        "bob": 4.0
+      }
+    }
+  ],
+  "walk": [
+    {
+      "file": "walk_0.png",
+      "head": {
+        "x": 262.0,
+        "y": 148.0,
+        "size": 88.0,
+        "rotation": 2.0,
+        "bob": 3.0
+      }
+    },
+    {
+      "file": "walk_1.png",
+      "head": {
+        "x": 262.0,
+        "y": 148.0,
+        "size": 88.0,
+        "rotation": 1.0,
+        "bob": 6.0
+      }
+    },
+    {
+      "file": "walk_2.png",
+      "head": {
+        "x": 262.0,
+        "y": 148.0,
+        "size": 88.0,
+        "rotation": -1.5,
+        "bob": -2.0
+      }
+    },
+    {
+      "file": "walk_3.png",
+      "head": {
+        "x": 262.0,
+        "y": 148.0,
+        "size": 88.0,
+        "rotation": -2.0,
+        "bob": 3.0
+      }
+    },
+    {
+      "file": "walk_4.png",
+      "head": {
+        "x": 262.0,
+        "y": 148.0,
+        "size": 88.0,
+        "rotation": -1.0,
+        "bob": 6.0
+      }
+    },
+    {
+      "file": "walk_5.png",
+      "head": {
+        "x": 262.0,
+        "y": 148.0,
+        "size": 88.0,
+        "rotation": 1.5,
+        "bob": -3.0
+      }
+    }
+  ]
+}
