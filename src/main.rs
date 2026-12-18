@@ -1,4 +1,5 @@
 mod app;
+mod buddy;
 mod config;
 mod webview;
 
@@ -10,6 +11,14 @@ pub const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 pub const DOCK_ICON_PNG: &[u8] = include_bytes!("../assets/dock_icon.png");
 
 fn main() -> Result<(), cpui::Error> {
+    if std::env::args().any(|arg| arg == "--buddy-preview") {
+        if let Err(err) = buddy::run_preview() {
+            eprintln!("Buddy preview error: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let logo = Bitmap::from_png(LOGO_PNG).ok();
     let dock_icon = Bitmap::from_png(DOCK_ICON_PNG).ok().or_else(|| logo.clone());
     let (light, dark) = build_themes();
@@ -25,5 +34,12 @@ fn main() -> Result<(), cpui::Error> {
         options = options.icon(icon);
     }
 
-    cpui::run(options, OneBytestroneApp::new(logo))
+    if std::env::args().any(|arg| arg == "--buddy-demo") {
+        if let Err(err) = buddy::overlay::run_demo() {
+            eprintln!("Buddy demo error: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    cpui::run_in_background(options.clone(), OneBytestroneApp::new(logo, options))
 }

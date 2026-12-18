@@ -656,6 +656,13 @@ impl WebViewPool {
         }
     }
 
+    /// Drops child WebViews when the parent window closes while keeping the persistent WebContext.
+    pub fn clear_views(&mut self) {
+        self.views.clear();
+        self.last_bounds.clear();
+        self.last_visible.clear();
+    }
+
     pub fn ensure_and_sync(
         &mut self,
         ui: &Ui<'_>,

@@ -1,0 +1,328 @@
+{
+  "name": "Byte Buddy",
+  "fps": 16,
+  "idle": [
+    {
+      "file": "idle_0.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 0.0,
+        "bob": 0.0
+      }
+    },
+    {
+      "file": "idle_1.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 0.23,
+        "bob": 0.61
+      }
+    },
+    {
+      "file": "idle_2.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 0.42,
+        "bob": 1.13
+      }
+    },
+    {
+      "file": "idle_3.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 0.55,
+        "bob": 1.48
+      }
+    },
+    {
+      "file": "idle_4.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 0.6,
+        "bob": 1.6
+      }
+    },
+    {
+      "file": "idle_5.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 0.55,
+        "bob": 1.48
+      }
+    },
+    {
+      "file": "idle_6.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 0.42,
+        "bob": 1.13
+      }
+    },
+    {
+      "file": "idle_7.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 0.23,
+        "bob": 0.61
+      }
+    },
+    {
+      "file": "idle_8.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 0.0,
+        "bob": 0.0
+      }
+    },
+    {
+      "file": "idle_9.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": -0.23,
+        "bob": -0.61
+      }
+    },
+    {
+      "file": "idle_10.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": -0.42,
+        "bob": -1.13
+      }
+    },
+    {
+      "file": "idle_11.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": -0.55,
+        "bob": -1.48
+      }
+    },
+    {
+      "file": "idle_12.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": -0.6,
+        "bob": -1.6
+      }
+    },
+    {
+      "file": "idle_13.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": -0.55,
+        "bob": -1.48
+      }
+    },
+    {
+      "file": "idle_14.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": -0.42,
+        "bob": -1.13
+      }
+    },
+    {
+      "file": "idle_15.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": -0.23,
+        "bob": -0.61
+      }
+    }
+  ],
+  "walk": [
+    {
+      "file": "walk_0.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 2.0,
+        "bob": 1.1
+      }
+    },
+    {
+      "file": "walk_1.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 2.54,
+        "bob": 2.9
+      }
+    },
+    {
+      "file": "walk_2.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 2.99,
+        "bob": 3.01
+      }
+    },
+    {
+      "file": "walk_3.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 3.29,
+        "bob": 1.35
+      }
+    },
+    {
+      "file": "walk_4.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 3.4,
+        "bob": -1.1
+      }
+    },
+    {
+      "file": "walk_5.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 3.29,
+        "bob": -2.9
+      }
+    },
+    {
+      "file": "walk_6.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 2.99,
+        "bob": -3.01
+      }
+    },
+    {
+      "file": "walk_7.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 2.54,
+        "bob": -1.35
+      }
+    },
+    {
+      "file": "walk_8.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 2.0,
+        "bob": 1.1
+      }
+    },
+    {
+      "file": "walk_9.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 1.46,
+        "bob": 2.9
+      }
+    },
+    {
+      "file": "walk_10.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 1.01,
+        "bob": 3.01
+      }
+    },
+    {
+      "file": "walk_11.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 0.71,
+        "bob": 1.35
+      }
+    },
+    {
+      "file": "walk_12.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 0.6,
+        "bob": -1.1
+      }
+    },
+    {
+      "file": "walk_13.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 0.71,
+        "bob": -2.9
+      }
+    },
+    {
+      "file": "walk_14.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 1.01,
+        "bob": -3.01
+      }
+    },
+    {
+      "file": "walk_15.png",
+      "head": {
+        "x": 128,
+        "y": 80,
+        "size": 96,
+        "rotation": 1.46,
+        "bob": -1.35
+      }
+    }
+  ]
+}

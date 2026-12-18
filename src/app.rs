@@ -1,9 +1,17 @@
 use std::collections::HashSet;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use cpui::{
     App, AppControl, Bitmap, CursorIcon, IconName, Key, Options, Response, Shortcut, Theme, Ui,
     Window,
 };
+use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
+
+use crate::buddy;
+use crate::buddy::overlay::{BuddyAction, BuddyOverlay};
+use crate::buddy::schedule::BuddyScheduler;
+use crate::buddy::settings::BuddySettingsController;
 
 use crate::config::{
     AppConfig, AppEntry, AppIcon, ThemeMode, build_app_url, default_apps, make_app_id,
@@ -62,10 +70,21 @@ pub struct OneBytestroneApp {
     confirm_sign_out: bool,
     top_bar_hint: Option<&'static str>,
     pending_compositor_refresh: Option<String>,
+    tray: Option<Tray>,
+    tray_initialized: bool,
+    main_window_options: Options,
+    main_window_opened: bool,
+    buddy_overlay: BuddyOverlay,
+    buddy_action_rx: mpsc::Receiver<BuddyAction>,
+    buddy_settings: BuddySettingsController,
+    pending_buddy_preview_now: bool,
+    scheduler: Option<BuddyScheduler>,
+    buddy_filled_today: bool,
+    buddy_snoozed_until: Option<Instant>,
 }
 
 impl OneBytestroneApp {
-    pub fn new(logo: Option<Bitmap>) -> Self {
+    pub fn new(logo: Option<Bitmap>, main_window_options: Options) -> Self {
         let config = AppConfig::load();
         let auto_select = config.has_signed_in;
         let auth_unlocked = config.has_signed_in;
@@ -74,6 +93,14 @@ impl OneBytestroneApp {
         } else {
             "Sign in with Microsoft (choose 'Yes' on 'Stay signed in?')".to_owned()
         };
+        let buddy_settings = BuddySettingsController::load(
+            &buddy::buddy_config_path(),
+            &buddy::buddy_packs_dir(),
+            &buddy::buddy_heads_dir(),
+        );
+        let (action_tx, buddy_action_rx) = mpsc::channel();
+        let mut buddy_overlay = BuddyOverlay::new(buddy_settings.active_composed.clone(), action_tx);
+        buddy_overlay.set_prompt(buddy_settings.config.bubble_text.clone());
         Self {
             config,
             pool: WebViewPool::new(auto_select),
@@ -92,6 +119,56 @@ impl OneBytestroneApp {
             confirm_sign_out: false,
             top_bar_hint: None,
             pending_compositor_refresh: None,
+            tray: None,
+            tray_initialized: false,
+            main_window_options,
+            main_window_opened: false,
+            buddy_overlay,
+            buddy_action_rx,
+            buddy_settings,
+            pending_buddy_preview_now: false,
+            scheduler: None,
+            buddy_filled_today: false,
+            buddy_snoozed_until: None,
+        }
+    }
+
+    fn open_or_focus_main_window(&self, app: &mut AppControl<'_>) {
+        if !app.windows().contains(&Window::MAIN) {
+            app.open_window(Window::MAIN, self.main_window_options.clone());
+        } else {
+            app.show_window(Window::MAIN);
+        }
+        app.focus_window(Window::MAIN);
+    }
+
+    fn select_timesheet_tab(&mut self) {
+        if let Some(id) = find_timesheet_app_id(&self.config.apps) {
+            self.activate_app(&id);
+        }
+    }
+
+    fn apply_buddy_action(&mut self, action: BuddyAction) -> bool {
+        match action {
+            BuddyAction::OpenTimesheet => {
+                self.select_timesheet_tab();
+                true
+            }
+            BuddyAction::AlreadyFilled => {
+                self.buddy_filled_today = true;
+                self.buddy_snoozed_until = None;
+                if let Some(scheduler) = &self.scheduler {
+                    scheduler.record_done_today();
+                }
+                false
+            }
+            BuddyAction::Snooze => {
+                self.buddy_snoozed_until = Some(Instant::now() + Duration::from_secs(600));
+                if let Some(scheduler) = &self.scheduler {
+                    scheduler.record_snooze();
+                }
+                false
+            }
         }
     }
 
@@ -107,6 +184,7 @@ impl OneBytestroneApp {
     fn activate_app(&mut self, id: &str) {
         if self.config.apps.iter().any(|a| a.id == id) {
             self.config.active_app_id = Some(id.to_owned());
+            #[cfg(not(test))]
             self.config.save();
             if self.pool.has_view(id) {
                 self.pending_compositor_refresh = Some(id.to_owned());
@@ -146,9 +224,11 @@ impl OneBytestroneApp {
 
     fn open_manage_window(&mut self, ui: &mut Ui<'_>) {
         self.confirm_sign_out = false;
-        let options = Options::new("Apps & Microsoft Session")
-            .size(560, 520)
-            .min_size(460, 400)
+        self.buddy_settings
+            .reload_packs(&buddy::buddy_packs_dir(), &buddy::buddy_heads_dir());
+        let options = Options::new("Settings — OneApp")
+            .size(620, 680)
+            .min_size(500, 480)
             .parent(Window::MAIN);
         ui.open_window(Self::manage_window(), options);
     }
@@ -159,6 +239,10 @@ impl OneBytestroneApp {
 
     fn manage_window() -> Window {
         Window::named("manage_apps")
+    }
+
+    fn crop_window() -> Window {
+        Window::named("buddy-head-crop")
     }
 
     fn process_web_events(&mut self, ui: &mut Ui<'_>) {
@@ -291,6 +375,7 @@ impl OneBytestroneApp {
             }
         }
 
+        self.buddy_overlay.observe_monitors(ui);
         self.process_web_events(ui);
         self.handle_cpui_shortcuts(ui);
 
@@ -1020,7 +1105,8 @@ impl OneBytestroneApp {
     }
 
     fn manage_apps_ui(&mut self, ui: &mut Ui<'_>) {
-        ui.set_title("Apps & Microsoft Session");
+        ui.set_title("Settings — OneApp");
+        self.buddy_overlay.observe_monitors(ui);
 
         let mut edit_target: Option<AppEntry> = None;
         let mut delete_id: Option<String> = None;
@@ -1079,6 +1165,37 @@ impl OneBytestroneApp {
                     }
                 });
             });
+
+            // Reminder buddy section
+            let buddy_effects = self.buddy_settings.settings_ui(
+                ui,
+                &buddy::buddy_packs_dir(),
+                &buddy::buddy_heads_dir(),
+                &buddy::buddy_config_path(),
+            );
+            if let Some(schedule_cfg) = buddy_effects.schedule_changed
+                && let Some(scheduler) = &self.scheduler
+            {
+                scheduler.update_config(schedule_cfg);
+            }
+            if let Some(composed) = buddy_effects.avatar_changed {
+                self.buddy_overlay.set_composed(composed);
+            }
+            if let Some(prompt) = buddy_effects.prompt_changed {
+                self.buddy_overlay.set_prompt(prompt);
+            }
+            if buddy_effects.open_crop_window {
+                let crop_opts = Options::new("Crop Head Photo")
+                    .size(380, 440)
+                    .resizable(false)
+                    .centered()
+                    .parent(Self::manage_window());
+                ui.open_window(Self::crop_window(), crop_opts);
+            }
+            if buddy_effects.preview_now {
+                self.pending_buddy_preview_now = true;
+                ui.waker().wake();
+            }
 
             // Apps management section
             ui.card().p(16).gap(12).children(|ui| {
@@ -1236,7 +1353,17 @@ impl OneBytestroneApp {
 impl App for OneBytestroneApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let win = ui.window();
-        if win == Self::add_app_window() {
+        if win == BuddyOverlay::window() {
+            self.buddy_overlay.ui(ui);
+        } else if win == Self::crop_window() {
+            if let Some(composed) = self.buddy_settings.crop_window_ui(
+                ui,
+                &buddy::buddy_heads_dir(),
+                &buddy::buddy_config_path(),
+            ) {
+                self.buddy_overlay.set_composed(composed);
+            }
+        } else if win == Self::add_app_window() {
             self.add_app_ui(ui);
         } else if win == Self::manage_window() {
             self.manage_apps_ui(ui);
@@ -1245,14 +1372,82 @@ impl App for OneBytestroneApp {
         }
     }
 
+    fn close_requested(&mut self, window: Window) -> bool {
+        if window == Window::MAIN {
+            self.pool.clear_views();
+            self.toolbar_applied = false;
+            self.appearance_applied = false;
+            self.loading_ids.clear();
+        } else if window == Self::crop_window() {
+            self.buddy_settings.head_editor.clear_source();
+        }
+        true
+    }
+
     fn update(&mut self, app: &mut AppControl<'_>) {
+        if !self.main_window_opened {
+            self.main_window_opened = true;
+            app.open_window(Window::MAIN, self.main_window_options.clone());
+        }
         if !self.dock_icon_applied {
             self.dock_icon_applied = true;
             set_macos_dock_icon(crate::DOCK_ICON_PNG);
         }
-        if app.windows().is_empty() {
-            app.quit();
+        if !self.tray_initialized {
+            self.tray_initialized = true;
+            let icon = buddy::tray_template_icon();
+            if let Ok(tray) = Tray::new("com.bytestrone.oneapp", &icon) {
+                tray.wake_with(app.waker());
+                tray.set_tooltip("OneApp");
+                tray.set_menu(
+                    &TrayMenu::new()
+                        .item(TrayItem::new("open", "Open OneApp"))
+                        .item(TrayItem::new("test_buddy", "Test buddy now"))
+                        .separator()
+                        .item(TrayItem::new("quit", "Quit")),
+                );
+                self.tray = Some(tray);
+            }
         }
+        if self.scheduler.is_none() {
+            self.scheduler = Some(BuddyScheduler::start(
+                buddy::buddy_schedule_path(),
+                self.buddy_settings.config.schedule.clone(),
+                app.waker(),
+            ));
+        }
+        if std::mem::take(&mut self.pending_buddy_preview_now) {
+            self.buddy_overlay.trigger_preview(app);
+        }
+        if app.reopened() {
+            self.open_or_focus_main_window(app);
+        }
+        let should_trigger_scheduled = self
+            .scheduler
+            .as_ref()
+            .is_some_and(|s| !self.buddy_overlay.is_active() && s.poll_should_trigger());
+        if should_trigger_scheduled {
+            self.buddy_overlay.trigger(app);
+        }
+        let actions: Vec<_> = self.buddy_action_rx.try_iter().collect();
+        for action in actions {
+            if self.apply_buddy_action(action) {
+                self.open_or_focus_main_window(app);
+            }
+        }
+        let events: Vec<_> = self.tray.iter().flat_map(Tray::events).collect();
+        for event in events {
+            match event {
+                TrayEvent::Clicked => self.open_or_focus_main_window(app),
+                TrayEvent::Menu(id) if id == "open" => self.open_or_focus_main_window(app),
+                TrayEvent::Menu(id) if id == "test_buddy" => {
+                    self.buddy_overlay.trigger_preview(app);
+                }
+                TrayEvent::Menu(id) if id == "quit" => app.quit(),
+                _ => {}
+            }
+        }
+        // Intentionally keep running when `app.windows().is_empty()` so tray + scheduler stay active.
     }
 }
 
@@ -1376,4 +1571,42 @@ fn title_case_slug(slug: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn find_timesheet_app_id(apps: &[AppEntry]) -> Option<String> {
+    apps.iter()
+        .find(|a| {
+            a.id == "timesheet"
+                || a.slug.trim_matches('/').eq_ignore_ascii_case("timesheet")
+                || a.url().trim_end_matches('/').ends_with("/timesheet")
+        })
+        .or_else(|| apps.first())
+        .map(|a| a.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_timesheet_app_and_routes_buddy_actions() {
+        let apps = default_apps();
+        assert_eq!(find_timesheet_app_id(&apps).as_deref(), Some("timesheet"));
+
+        let mut app = OneBytestroneApp::new(None, Options::new("OneApp"));
+        app.config.apps = apps;
+        app.config.active_app_id = Some("care".to_owned());
+
+        // Check Snooze and AlreadyFilled state updates without saving user config
+        assert!(!app.apply_buddy_action(BuddyAction::Snooze));
+        assert!(app.buddy_snoozed_until.is_some());
+
+        assert!(!app.apply_buddy_action(BuddyAction::AlreadyFilled));
+        assert!(app.buddy_filled_today);
+        assert!(app.buddy_snoozed_until.is_none());
+
+        // OpenTimesheet signals focusing main window + selecting timesheet tab
+        assert!(app.apply_buddy_action(BuddyAction::OpenTimesheet));
+        assert_eq!(app.config.active_app_id.as_deref(), Some("timesheet"));
+    }
 }
